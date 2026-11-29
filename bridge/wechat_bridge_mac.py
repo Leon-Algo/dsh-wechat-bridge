@@ -3,9 +3,6 @@
 """
 DSH · 微信桥接 Mac 版 v2（OCR 采集 + AppleScript 发送；不注入、不修改微信、不碰数据库）
 
-由 bridge/wechat_bridge.py 平台分发器在 macOS 上拉起（host.js 零改动）；
-采集工具二进制默认在本目录旁的 mac-bin/（wx_winid / wx_ocr / wx_pixel，swift 源码在 ../swift/）。
-
 与 Windows 版同一 HTTP 契约，桥脚本可互换：
   - 收：每轮截窗 → accurate OCR 读取「当前已打开会话」的气泡 → 新消息 POST /dsh-wechat-bridge/receive；
         侧栏快照差分只用于提示「其他会话有新消息」（不推送）
@@ -314,20 +311,55 @@ def parse_sidebar(rows, img_w):
 
 # ---------------- 消息区解析 ----------------
 
+def classify_bg(rgb):
+    """背景分类：green=out气泡, gray=in气泡, dark=聊天背景(无气泡=昵称行), None=不可判定。
+    标定（2026-11-29 深色模式实测）：暗底 30,30,31 / in灰底 47,47,48 / out绿底 106,206,146。"""
+    if rgb is None:
+        return None
+    r, g, b = rgb
+    if is_wechat_green(rgb):
+        return "green"
+    mx = max(r, g, b)
+    if 35 <= mx <= 100 and abs(r - g) < 25 and abs(g - b) < 30:
+        return "gray"
+    if mx <= 40:
+        return "dark"
+    return None
+
+
 def parse_bubbles(rows, img_w, png=None, ox=0, oy=0):
-    """消息区 OCR 行 -> [(方向, 文本)]。方向 'in'=别人，'out'=自己。
+    """消息区 OCR 行 -> [(方向, 文本, sender)]。方向 'in'=别人，'out'=自己。
+    群聊：sender=昵称行（暗底漂浮文字，通过像素背景分类识别）；单聊：sender=空。
     分组规则（实测：同一气泡内 y 间隔 < 55px，气泡间 ≥ 55px）；
-    方向规则：优先颜色探针（气泡左缘内侧绿 = 自己发的，标定 106,206,146），
-    探针不可用时退回几何：右缘 x_end > 0.935*img_w => 自己；左缘 < 0.45*img_w => 别人；
-    其余按 in 处理，靠 sent_echo 文本兜底（在 receive_loop 里过滤）。"""
+    方向规则：颜色探针正向证据（绿=out）+ 几何兜底。
+    坑（2026-11-29 像素标定）：昵称行左缘 = 暗底 30,30,31；in 气泡左缘 = 灰 47,47,48；
+    out 气泡左缘 = 绿 106,206,146。三种信号完全可分（classify_bg）。"""
     if not rows:
         return []
     rows = sorted(rows, key=lambda r: (r["y"], r["x"]))
-    bubbles = []
+
+    # 逐行背景分类：探针在文字左缘外 12px（气泡底内/聊天底）
+    nick_rows = []       # 暗底漂浮文字 = 昵称候选
+    bubble_rows = []     # 有气泡底的行
     for r in rows:
         t = (r.get("text") or "").strip()
         if not t or TIME_RE.match(t) or NEWMSG_RE.search(t):
             continue
+        if png:
+            px = ox + r["x"] - 12
+            py = oy + r["y"] + r.get("h", 30) // 2
+            bg = classify_bg(probe_color(png, px, py, 3, 3))
+        else:
+            bg = None
+        if bg == "dark":
+            nick_rows.append(r)
+        else:
+            bubble_rows.append(r)
+
+    # 聚类（只用 bubble 行）
+    bubble_rows = sorted(bubble_rows, key=lambda r: (r["y"], r["x"]))
+    bubbles = []
+    for r in bubble_rows:
         x_end = r["x"] + r["w"]
         if bubbles and r["y"] - bubbles[-1]["rows"][-1]["y"] < 55:
             bubbles[-1]["rows"].append(r)
@@ -335,12 +367,26 @@ def parse_bubbles(rows, img_w, png=None, ox=0, oy=0):
             bubbles[-1]["x_end"] = max(bubbles[-1]["x_end"], x_end)
         else:
             bubbles.append({"rows": [r], "x_start": r["x"], "x_end": x_end})
+
+    # 群聊昵称配对：每个昵称行找其下方最近的气泡（y 差 ≤ 80px），设为 sender
+    for n in nick_rows:
+        n_bottom = n["y"] + n.get("h", 30)
+        best = None
+        for b in bubbles:
+            b_top = b["rows"][0]["y"]
+            if b_top > n["y"] and 0 < b_top - n_bottom <= 80:
+                if best is None or b["rows"][0]["y"] < best["rows"][0]["y"]:
+                    best = b
+        if best is not None:
+            best.setdefault("sender", n["text"].strip())
+
     out = []
     for b in bubbles:
         text = "\n".join((r.get("text") or "").strip() for r in sorted(b["rows"], key=lambda r: r["y"]))
         if not text:
             continue
         side = None
+        sender = b.get("sender", "")
         if png:
             mid_y = (b["rows"][0]["y"] + b["rows"][-1]["y"]) // 2 + 12
             rgb = probe_color(png, ox + b["x_start"] + 4, oy + mid_y)
@@ -356,7 +402,7 @@ def parse_bubbles(rows, img_w, png=None, ox=0, oy=0):
                 side = "in"
             else:
                 side = "in"
-        out.append((side, text))
+        out.append((side, text, sender))
     return out
 
 
@@ -551,7 +597,7 @@ def read_open_chat(info, png, rows=None, sidebar_y=None):
     return (name or title or None), bubbles
 
 
-def push_message(chat, text):
+def push_message(chat, text, sender=""):
     now = time.time()
     k = norm(chat)
     if now - last_push.get(k, 0) < 5:
@@ -562,13 +608,13 @@ def push_message(chat, text):
         "chat": chat,
         "chatId": "",
         "chatType": "private",
-        "sender": chat,
+        "sender": sender or chat,
         "senderId": "",
         "atMe": False,
         "图片": [],
         "图片类型": "",
     })
-    log("→ DSH：%s ｜ %s" % (chat, text[:40].replace("\n", " ")))
+    log("→ DSH：%s ｜ %s ｜ from %s" % (chat, text[:40].replace("\n", " "), sender or chat))
     return True
 
 
@@ -629,7 +675,8 @@ def receive_once(debug=False):
         # 按原样当钥匙会把 seen/静默/回显全部劈成两份 → 切换判定抖动 + 自己的回声被当新消息
         # （自检时 AI 回复被标题变体判定为「切会话→停机漏收」实锤推回 DSH）。统一用归一键。
         ckey = norm(title)
-        incoming = [t for side, t in bubbles if side == "in"]
+        incoming = [t for side, t, s in bubbles if side == "in"]
+        sender_of = {norm(t): s for side, t, s in bubbles if s}   # 正文→sender 映射
         seen = seen_bubbles.setdefault(ckey, deque(maxlen=40))
         if ckey != last_open_title:
             # 刚切到这个会话：铺底防回环。
@@ -649,7 +696,7 @@ def receive_once(debug=False):
             if backlogged:
                 log("采集会话：「%s」｜ 发现 %d 条停机漏收，补推" % (title, len(backlogged)))
                 for t in backlogged[-3:]:
-                    if push_message(title, t):
+                    if push_message(title, t, sender_of.get(norm(t), "")):
                         processed += 1
                     time.sleep(5.2)  # push_message 每会话 5s 节流
             else:
@@ -660,7 +707,7 @@ def receive_once(debug=False):
                      and now >= muted_until.get(ckey, 0)
                      and now - sent_texts.get(norm(t), 0) >= 180]
             for t in fresh[-3:]:
-                if push_message(title, t):
+                if push_message(title, t, sender_of.get(norm(t), "")):
                     processed += 1
             for t in incoming:
                 if norm(t) not in seen:
@@ -724,7 +771,7 @@ def main():
     p.add_argument("--token", default="")
     p.add_argument("--poll", type=float, default=3.0)
     p.add_argument("--nick", default="", help="小号昵称（预留）")
-    p.add_argument("--tools-dir", default=os.path.join(here, "mac-bin"))
+    p.add_argument("--tools-dir", default=os.path.join(here, "bin"))
     p.add_argument("--dry-send", action="store_true", help="不真发，只打日志（测试用）")
     p.add_argument("--once", action="store_true", help="收消息只跑一轮（测试用）")
     p.add_argument("--no-keep-awake", action="store_true",
