@@ -11,13 +11,33 @@
 # 开机自启：bash tools/install_watchdog.sh（装 LaunchAgent，可用 uninstall 卸载）
 
 CFG="$HOME/.dsh/wechat-bridge-config.json"
-DSH="${DSH_ORIGIN:-http://127.0.0.1:62890}"
 WLOG="$HOME/.dsh/wx-mac-bridge/watchdog.log"
+ORIGIN_CACHE="$HOME/.dsh/wx-mac-bridge/dsh_origin.txt"
 LAST=0
 
 log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$WLOG"; }
 
-log "看门狗启动（DSH=$DSH，每 20s 巡检）"
+# DSH 端口每次启动会变（2026-11-29 实锤：DSH 重启后 62890→53034，旧版看门狗对着死端口空触发 3 轮，
+# 桥死了近 20 分钟没人拉起）。解析顺序：环境变量 → 缓存文件（先验证还活着）→ 探测本机 LISTEN 端口 → 兜底。
+resolve_dsh() {
+  if [ -n "${DSH_ORIGIN:-}" ]; then echo "$DSH_ORIGIN"; return; fi
+  if [ -s "$ORIGIN_CACHE" ]; then
+    O=$(cat "$ORIGIN_CACHE" 2>/dev/null)
+    curl -s -m 2 "$O/dsh-wechat-bridge/state" 2>/dev/null | grep -q '"ok":true' && { echo "$O"; return; }
+  fi
+  for p in $(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk '{print $9}' | sed 's/.*://' | sort -u); do
+    case "$p" in *[!0-9]*) continue ;; esac
+    [ "$p" -lt 1024 ] && continue
+    O="http://127.0.0.1:$p"
+    if curl -s -m 2 "$O/dsh-wechat-bridge/state" 2>/dev/null | grep -q '"ok":true'; then
+      echo "$O" > "$ORIGIN_CACHE" 2>/dev/null
+      echo "$O"; return
+    fi
+  done
+  echo "http://127.0.0.1:62890"
+}
+
+log "看门狗启动（DSH 端口动态发现，每 20s 巡检）"
 while true; do
   sleep 20
   pgrep -f "wechat_bridge.py --dsh" >/dev/null 2>&1 && continue
@@ -28,7 +48,12 @@ while true; do
   # 桥死时其 caffeinate -d 子进程已成孤儿（kill -9 场景走不到 finally），重启前顺手清掉防堆积
   # 括号技巧防 pkill 自匹配误伤（2026-11-28 两次实锤误杀排查用进程）
   pkill -f "caffeinate[ ]-d" 2>/dev/null || true
-  curl -s -m 10 -X POST "$DSH/dsh-wechat-bridge/bridge/start" -o /dev/null
+  DSH=$(resolve_dsh)
+  RES=$(curl -s -m 10 -X POST "$DSH/dsh-wechat-bridge/bridge/start" 2>/dev/null)
   LAST=$NOW
-  log "桥进程不在且总开关开 → 已触发 bridge/start"
+  if echo "$RES" | grep -q '"ok":true'; then
+    log "桥进程不在且总开关开 → 已触发 bridge/start（DSH=$DSH）"
+  else
+    log "触发 bridge/start 失败（DSH=$DSH）：${RES:-无响应}"
+  fi
 done
