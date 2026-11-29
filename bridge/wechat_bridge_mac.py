@@ -191,7 +191,10 @@ def capture_window(winid, out_png):
                           "-l%d" % winid, out_png], timeout=20)
         ok = rc == 0 and os.path.exists(out_png)
         size = os.path.getsize(out_png) if ok else 0
-        return ok and size > 150 * 1024, size   # 880pt 窗口真内容 ≥ 400KB，黑图 ≈ 100KB
+        # 阈值 60KB：聊天窗口内容稀疏时（纯深色背景+几行字）PNG 仅 ~150KB，
+        # 而睡眠黑图（同尺寸纯黑）压缩后 ~20-30KB —— 60KB 能干净区分两者。
+        # （2026-11-30 实测：150KB 阈值会把 148KB 的正常稀疏画面判成失败 → 桥空转）
+        return ok and size > 60 * 1024, size
     ok, size = _shot()
     if ok:
         return True
