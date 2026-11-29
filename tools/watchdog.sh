@@ -38,8 +38,14 @@ resolve_dsh() {
 }
 
 log "看门狗启动（DSH 端口动态发现，每 20s 巡检）"
+i=0
 while true; do
   sleep 20
+  # 巡检（只读告警）每 3 轮约 60s 跑一次：无论桥死活都要扫日志，故放在进程检查之前
+  i=$((i + 1))
+  if [ $((i % 3)) -eq 0 ]; then
+    bash "$HOME/.dsh/wx-mac-bridge/tools/patrol.sh" >/dev/null 2>&1 || true
+  fi
   pgrep -f "wechat_bridge.py --dsh" >/dev/null 2>&1 && continue
   NOW=$(date +%s)
   [ $((NOW - LAST)) -lt 60 ] && continue
