@@ -60,8 +60,10 @@ DSH = ""
 TOKEN = ""
 POLL_SEC = 3.0
 OUTBOX_POLL_SEC = 2.0   # 出站轮询独立于采集轮询：回复出箱延上限直接决定回复体感延迟
-CFG = {"主人": [], "屏蔽": [], "活跃群": []}
+CFG = {"主人": [], "屏蔽": [], "活跃群": [], "群上下文条数": 6, "日记": True,
+       "日记目录": "", "群回复间隔秒": 30.0, "群每小时上限": 6.0}
 MY_NICK = ""
+ALIASES = []        # 群里 @ 这些名字才算「点名」（--aliases + 设置页「主人」）
 
 TOOL_DIR = ""       # bin 目录（wx_winid / wx_ocr）
 
@@ -72,6 +74,8 @@ sent_echo = {}       # (会话名, 规整文本) -> 发送时刻
 sent_texts = {}      # 规整文本 -> 发送时刻（全局回显键，免疫标题 OCR 变体）
 muted_until = {}     # 会话名 -> 时刻（发送后静默窗口）
 last_push = {}       # 会话名 -> 上次推送时刻（每会话限频）
+chat_hits = {}       # 群名 -> [回复时刻]（群频率闸：回复间隔 + 每小时上限）
+recent_texts = {}    # 归一键 -> deque([...]) 最近读到的消息原文（群上下文拼给模型看）
 _miss_streak = 0     # 窗口连续缺失轮数（自愈计数）
 _last_reopen = 0.0   # 上次 reopen 尝试时刻
 last_open_title = "" # 当前读取的已打开会话标题（切换会话时重置指纹，不推历史）
@@ -137,6 +141,11 @@ def refresh_config():
         "主人": [str(x).strip() for x in (c.get("主人") or []) if str(x).strip()],
         "屏蔽": [str(x).strip() for x in (c.get("屏蔽") or []) if str(x).strip()],
         "活跃群": [str(x).strip() for x in (c.get("活跃群") or []) if str(x).strip()],
+        "群上下文条数": max(0, min(50, int(c.get("群上下文条数") or 0))),
+        "日记": c.get("日记") is not False,
+        "日记目录": str(c.get("日记目录") or "").strip(),
+        "群回复间隔秒": max(0.0, float(c.get("群回复间隔秒") or 0)),
+        "群每小时上限": max(0.0, float(c.get("群每小时上限") or 0)),
     }
     return True
 
@@ -613,7 +622,99 @@ def read_open_chat(info, png, rows=None, sidebar_y=None):
     return (name or title or None), bubbles
 
 
-def push_message(chat, text, sender=""):
+# ---------------- 群聊语义：类型 / 点名 / 频率 / 日记 / 上下文 ----------------
+
+def is_group_chat(chat, bubbles=None):
+    """群聊判据（Mac 版，纯屏幕证据，零配置）：
+    ①标题带成员数（群里标题是「群名（N）」，私聊没有）；
+    ②消息区出现了漂浮昵称行（parse_bubbles 的 sender）——群聊才有人名标签。
+    另兼容设置页「活跃群」名单（老宿主有此键时也算群）。
+    OCR 拿不到 @chatroom 底层 id，这两条是可靠的替代信号。"""
+    if re.search(r"[（(]\d+[)）]\s*$", str(chat or "")):
+        return True
+    if bubbles and any(s for _sd, _t, s in bubbles if s):
+        return True
+    nk = norm(chat)
+    return any(norm(g) == nk for g in CFG.get("活跃群") or [])
+
+
+def group_rate_ok(chat):
+    """群频率闸（对齐 Windows 版）：回复间隔秒 + 每小时上限。只拦普通群友的闲聊，
+    点名 / 主人说话不走这里（调用方保证）。"""
+    gap = CFG.get("群回复间隔秒") or 0
+    per_hour = CFG.get("群每小时上限") or 0
+    if not gap and not per_hour:
+        return True
+    now = time.time()
+    hits = [t for t in chat_hits.get(chat, []) if now - t < 3600]
+    if gap and hits and now - hits[-1] < gap:
+        log("群频率：%s 刚回过，%.0f 秒内不再接" % (chat, gap))
+        return False
+    if per_hour and len(hits) >= per_hour:
+        log("群频率：%s 这一小时已经接了 %d 次，够了" % (chat, len(hits)))
+        return False
+    hits.append(now)
+    chat_hits[chat] = hits
+    return True
+
+
+def diary_path(chat):
+    base = CFG.get("日记目录") or os.path.join(os.path.expanduser("~"), ".dsh", "wechat-diary")
+    day = time.strftime("%Y-%m-%d")
+    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", chat).strip("_")[:60] or "群"
+    return os.path.join(base, day, safe + ".md")
+
+
+def diary_append(chat, ts, who, content):
+    """群聊记忆：不管点没点名都记（对齐 Windows 版），按天一个文件。"""
+    p = diary_path(chat)
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        new = not os.path.exists(p)
+        with open(p, "a", encoding="utf-8") as f:
+            if new:
+                f.write("# %s · %s\n\n" % (chat, time.strftime("%Y-%m-%d")))
+            t = time.strftime("%H:%M", time.localtime(ts or time.time()))
+            f.write("- %s %s：%s\n" % (t, who or "某人", content))
+    except Exception as e:
+        log("写日记失败：", repr(e))
+
+
+def group_context(ckey, limit):
+    """那群最近在聊什么：取最近读到的消息原文拼成一段给模型看（对齐 Windows 版语义）。"""
+    if limit <= 0:
+        return ""
+    items = list(recent_texts.get(ckey) or [])[:-1][-limit:]   # 最后一条就是当前这句
+    if not items:
+        return ""
+    lines = ["（群上下文，最近 %d 条）" % len(items)]
+    lines += ["- " + str(t).replace("\n", " ")[:120] for t in items]
+    return "\n".join(lines) + "\n"
+
+
+def at_me_in(text):
+    """点名判据：@别名 / ＠别名 / @所有人。别名 = --aliases + 设置页「主人」。"""
+    names = [a for a in ALIASES if a] + ["所有人", "全体成员"]
+    return any(("@" + a) in text or ("＠" + a) in text for a in names)
+
+
+def deliver(title, text, sender, gate=True, is_group=None):
+    """按会话类型补齐群语义后推送（chatType / atMe / 群上下文 / 群频率）。
+    gate=False 用于停机漏收补推：补的是已经发生的事实，不该被频率闸吞掉。"""
+    if is_group is None:
+        is_group = is_group_chat(title)
+    at_me = False
+    if is_group:
+        at_me = at_me_in(text)
+        if not at_me and gate and not group_rate_ok(title):
+            return False
+        text = group_context(norm(title), int(CFG.get("群上下文条数") or 0)) + (
+            "（这条点名了你，必须回。）" if at_me else
+            "（这条没点名你：想回就回；不想回就只回两个字 [不回]，别发别的。）") + text
+    return push_message(title, text, sender, is_group, at_me)
+
+
+def push_message(chat, text, sender="", is_group=False, at_me=False):
     if PUSH_OFF:
         log("（rotate-test 不推送）%s ｜ %s" % (chat, text[:30]))
         return False
@@ -626,14 +727,16 @@ def push_message(chat, text, sender=""):
         "text": text,
         "chat": chat,
         "chatId": "",
-        "chatType": "private",
-        "sender": sender or chat,
+        "chatType": "group" if is_group else "private",
+        "sender": (sender or ("群里的人" if is_group else chat)),
         "senderId": "",
-        "atMe": False,
+        "atMe": at_me if is_group else True,
         "图片": [],
         "图片类型": "",
     })
-    log("→ DSH：%s ｜ %s ｜ from %s" % (chat, text[:40].replace("\n", " "), sender or chat))
+    log("→ DSH：%s ｜ %s ｜ from %s%s" % (
+        chat, text[:40].replace("\n", " "), sender or chat,
+        ("（群·%s）" % ("点名" if at_me else "未点名")) if is_group else ""))
     return True
 
 
@@ -805,6 +908,16 @@ def receive_once(debug=False):
         incoming = [t for side, t, s in bubbles if side == "in"]
         sender_of = {norm(t): s for side, t, s in bubbles if s}   # 正文→sender 映射
         seen = seen_bubbles.setdefault(ckey, deque(maxlen=40))
+        is_group = is_group_chat(title, bubbles)
+        newly = [t for t in incoming if norm(t) not in seen]
+        if newly:
+            ring = recent_texts.setdefault(ckey, deque(maxlen=20))
+            for t in newly:   # 群上下文原料 + 群日记：只在「新读到的」上记，避免每轮重复
+                if not ring or ring[-1] != t:
+                    ring.append(t)
+            if is_group and CFG.get("日记"):
+                for t in newly:
+                    diary_append(title, time.time(), sender_of.get(norm(t), ""), t)
         if ckey != last_open_title:
             # 刚切到这个会话：铺底防回环。
             # 坑（2026-11-28 实测）：停机期间到达的消息不在持久指纹里，整体铺底会把
@@ -823,7 +936,7 @@ def receive_once(debug=False):
             if backlogged:
                 log("采集会话：「%s」｜ 发现 %d 条停机漏收，补推" % (title, len(backlogged)))
                 for t in backlogged[-3:]:
-                    if push_message(title, t, sender_of.get(norm(t), "")):
+                    if deliver(title, t, sender_of.get(norm(t), ""), gate=False, is_group=is_group):
                         processed += 1
                     time.sleep(5.2)  # push_message 每会话 5s 节流
             else:
@@ -834,7 +947,7 @@ def receive_once(debug=False):
                      and now >= muted_until.get(ckey, 0)
                      and now - sent_texts.get(norm(t), 0) >= 180]
             for t in fresh[-3:]:
-                if push_message(title, t, sender_of.get(norm(t), "")):
+                if deliver(title, t, sender_of.get(norm(t), ""), is_group=is_group):
                     processed += 1
             for t in incoming:
                 if norm(t) not in seen:
@@ -884,6 +997,9 @@ def receive_loop(once=False, debug=False):
             if empty_streak > 0 and empty_streak % 40 == 0:
                 log("…仍在轮询（暂无新消息，连续 %d 轮空转）" % empty_streak)
             if not once and not debug:
+                if time.time() - getattr(receive_loop, "_cfg", 0.0) >= 30:
+                    receive_loop._cfg = time.time()
+                    refresh_config()   # 群名单/频率/日记开关改了 30 秒内生效，不用重启桥
                 lv = getattr(receive_loop, "_lv", 0.0)
                 if time.time() - lv >= VISIT_MIN_GAP:
                     receive_loop._lv = time.time()
@@ -907,6 +1023,7 @@ def main():
     p.add_argument("--token", default="")
     p.add_argument("--poll", type=float, default=3.0)
     p.add_argument("--nick", default="", help="小号昵称（预留）")
+    p.add_argument("--aliases", default="", help="群里叫这些名字算点名（逗号分隔）")
     p.add_argument("--tools-dir", default="")
     p.add_argument("--dry-send", action="store_true", help="不真发，只打日志（测试用）")
     p.add_argument("--once", action="store_true", help="收消息只跑一轮（测试用）")
@@ -919,6 +1036,7 @@ def main():
     args = p.parse_args()
 
     DSH, TOKEN, MY_NICK = args.dsh, args.token, args.nick
+    ALIASES[:] = [x.strip() for x in str(args.aliases or "").split(",") if x.strip()]
     POLL_SEC = max(2.0, args.poll)
     # 仓库布局用 mac-bin/，部署布局（插件目录重命名）用 bin/：两边都开箱即用
     TOOL_DIR = args.tools_dir or (
@@ -956,6 +1074,10 @@ def main():
         pass
 
     refresh_config()
+    log("配置：群上下文 %d 条｜日记 %s｜群频率 间隔%.0fs/上限%.0f｜主人 %s｜屏蔽 %d 个" % (
+        int(CFG.get("群上下文条数") or 0), "开" if CFG.get("日记") else "关",
+        CFG.get("群回复间隔秒") or 0, CFG.get("群每小时上限") or 0,
+        "、".join(CFG.get("主人") or []) or "（空）", len(CFG.get("屏蔽") or [])))
     if args.rotate_test:
         PUSH_OFF = True
         info = window_info()
