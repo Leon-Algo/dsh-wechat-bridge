@@ -44,8 +44,17 @@ import time
 import urllib.request
 from collections import deque
 
+try:  # 合成点击（多会话切换原语）：需辅助功能权限；缺库时调度器自动降级关闭
+    from ApplicationServices import (CGEventCreateMouseEvent, CGEventPost, CGPoint,
+                                     kCGEventMouseMoved, kCGEventLeftMouseDown,
+                                     kCGEventLeftMouseUp, kCGHIDEventTap)
+    _HAVE_CG = True
+except Exception:
+    _HAVE_CG = False
+
 STATE_DIR = os.path.expanduser("~/.dsh/wx-mac-bridge")
 STATE_FILE = os.path.join(STATE_DIR, "ocr_state.json")
+CONFIG_FILE = os.path.expanduser("~/.dsh/wechat-bridge-config.json")
 
 DSH = ""
 TOKEN = ""
@@ -68,6 +77,10 @@ _last_reopen = 0.0   # 上次 reopen 尝试时刻
 last_open_title = "" # 当前读取的已打开会话标题（切换会话时重置指纹，不推历史）
 log_fd = None
 _SAVE_LOCK = threading.Lock()   # 状态写盘锁：采集循环与出站线程都写 ocr_state.json
+PUSH_OFF = False     # rotate-test 自测模式：只点开采集、不推送
+last_sidebar = {}    # 最近一轮侧栏快照（多会话调度器读）
+visit_snap = {}      # 上次访问周期后的侧栏快照（归一键 -> 预览），差分用
+VISIT_MIN_GAP = 15.0 # 两次多会话访问周期的最小间隔（秒）
 
 TIME_RE = re.compile(r"^((?:[01]?\d|2[0-3]):[0-5]\d|星期[一二三四五六日天]|昨天|前天|\d{1,2}/\d{1,2})$")
 NEWMSG_RE = re.compile(r"新消息$")
@@ -601,6 +614,9 @@ def read_open_chat(info, png, rows=None, sidebar_y=None):
 
 
 def push_message(chat, text, sender=""):
+    if PUSH_OFF:
+        log("（rotate-test 不推送）%s ｜ %s" % (chat, text[:30]))
+        return False
     now = time.time()
     k = norm(chat)
     if now - last_push.get(k, 0) < 5:
@@ -619,6 +635,113 @@ def push_message(chat, text, sender=""):
     })
     log("→ DSH：%s ｜ %s ｜ from %s" % (chat, text[:40].replace("\n", " "), sender or chat))
     return True
+
+
+# ---------------- 多会话时间切片（侧栏点击原语） ----------------
+
+def sidebar_tops(info, png):
+    """侧栏会话名行：全窗 OCR 一次 + 区域切片 + 聚类顶行。返回 (rows, tops)，失败 rows=None。"""
+    if not capture_window(info.get("windowid", 0), png):
+        return None, []
+    s = float(info.get("scale") or 2.0)
+    rows = ocr_png(png)
+    side_px, h_px = int(312 * s), int(info["h"] * s)
+    rs = [r for r in slice_rows(rows, 0, 0, side_px, h_px)
+          if str(r.get("text") or "").strip() and int(r.get("x") or 0) < 500
+          and 110 < int(r.get("y") or 0) < h_px - 200]
+    rs.sort(key=lambda r: r["y"])
+    tops = []
+    for r in rs:  # y 间隔 >60px 视为新会话簇，簇顶行 = 会话名（与 parse_sidebar 同阈值）
+        if tops and r["y"] - tops[-1]["y"] <= 60:
+            continue
+        tops.append(r)
+    return rows, tops
+
+
+def open_chat_by_click(target, info):
+    """点侧栏行打开会话（合成点击，屏幕点坐标=窗口原点+像素/scale）。OCR 标题校验，失败重试一次。"""
+    if not _HAVE_CG:
+        return False
+    tnorm = norm(target)
+    for _attempt in (1, 2):
+        rows, tops = sidebar_tops(info, os.path.join(STATE_DIR, "wx_nav.png"))
+        if rows is None:
+            time.sleep(0.5)
+            continue
+        row = next((r for r in tops
+                    if len(norm(r.get("text"))) >= 2 and norm(r.get("text")).startswith(tnorm)), None)
+        if row is None:
+            return False
+        run(["osascript", "-e", 'tell application "WeChat" to activate'])
+        time.sleep(0.25)
+        s = float(info.get("scale") or 2.0)
+        x_pt = float(info["x"]) + 150 / s
+        y_pt = float(info["y"]) + (row["y"] + row["h"] / 2) / s
+        for ev in (kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp):
+            CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(None, ev, CGPoint(x_pt, y_pt), 0))
+            time.sleep(0.05)
+        time.sleep(0.9)
+        png2 = os.path.join(STATE_DIR, "wx_nav2.png")
+        if capture_window(info.get("windowid", 0), png2):
+            name2, _b = read_open_chat(info, png2, rows=ocr_png(png2), sidebar_y=dict(_sidebar_y))
+            if name2 and norm(name2).startswith(tnorm):
+                return True
+    log("↔ 点击切换「%s」未确认（重试后放弃）" % target)
+    return False
+
+
+def pick_visit_candidates():
+    """多会话访问候选：侧栏预览有变化 ∩ 设置页「绑定」名单 ∩ 非静默，最多 2 个。"""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+        bound = {norm(str(x.get("聊天") or "")) for x in (cfg.get("绑定") or []) if isinstance(x, dict)}
+    except Exception:
+        bound = set()
+    bound.discard("")
+    if not bound or not last_sidebar:
+        return []
+    now = time.time()
+    out = []
+    for name, preview in last_sidebar.items():
+        nk = norm(name)
+        if not nk or nk not in bound or name in CFG["屏蔽"]:
+            continue
+        if now < muted_until.get(nk, 0) or visit_snap.get(nk) == preview:
+            continue
+        out.append(name)
+    return out[:2]
+
+
+def visit_cycle(cands):
+    """时间切片：逐个点开候选 → 立即采集（走既有切换铺底/推送闸门）→ 切回原会话。"""
+    origin = last_open_title
+    done = 0
+    log("↔ 多会话轮询：访问 %s" % "、".join(cands))
+    for name in cands:
+        info = window_info()
+        if not info:
+            break
+        if open_chat_by_click(name, info):
+            time.sleep(0.5)
+            try:
+                receive_once()
+            except Exception as e:
+                log("访问「%s」采集出错：", name, repr(e))
+            done += 1
+            time.sleep(0.8)
+        visit_snap[norm(name)] = last_sidebar.get(name, "")
+    if origin and last_open_title != origin:
+        info = window_info()
+        if info and open_chat_by_click(origin, info):
+            time.sleep(0.5)
+            try:
+                receive_once()
+            except Exception:
+                pass
+    for name, preview in last_sidebar.items():
+        visit_snap[norm(name)] = preview
+    return done
 
 
 def receive_once(debug=False):
@@ -668,7 +791,8 @@ def receive_once(debug=False):
                          ensure_ascii=False, indent=2))
         return 0
 
-    global sidebar_snap, last_open_title
+    global sidebar_snap, last_open_title, last_sidebar
+    last_sidebar = dict(cur)
     now = time.time()
     processed = 0
 
@@ -757,6 +881,13 @@ def receive_loop(once=False, debug=False):
                 empty_streak = 0
             if empty_streak > 0 and empty_streak % 40 == 0:
                 log("…仍在轮询（暂无新消息，连续 %d 轮空转）" % empty_streak)
+            if not once and not debug:
+                lv = getattr(receive_loop, "_lv", 0.0)
+                if time.time() - lv >= VISIT_MIN_GAP:
+                    receive_loop._lv = time.time()
+                    cands = pick_visit_candidates()
+                    if cands:
+                        visit_cycle(cands)
         except Exception as e:
             log("收消息轮询出错：", repr(e))
         if once:
@@ -767,25 +898,30 @@ def receive_loop(once=False, debug=False):
 # ---------------- 入口 ----------------
 
 def main():
-    global DSH, TOKEN, POLL_SEC, MY_NICK, log_fd, TOOL_DIR
+    global DSH, TOKEN, POLL_SEC, MY_NICK, log_fd, TOOL_DIR, PUSH_OFF
     here = os.path.dirname(os.path.abspath(__file__))
     p = argparse.ArgumentParser()
     p.add_argument("--dsh", default=os.environ.get("DSH_ORIGIN", "http://127.0.0.1:3080"))
     p.add_argument("--token", default="")
     p.add_argument("--poll", type=float, default=3.0)
     p.add_argument("--nick", default="", help="小号昵称（预留）")
-    p.add_argument("--tools-dir", default=os.path.join(here, "bin"))
+    p.add_argument("--tools-dir", default="")
     p.add_argument("--dry-send", action="store_true", help="不真发，只打日志（测试用）")
     p.add_argument("--once", action="store_true", help="收消息只跑一轮（测试用）")
     p.add_argument("--no-keep-awake", action="store_true",
                    help="不阻止显示器睡眠（睡眠期间截图全黑、点击全失效）")
     p.add_argument("--scan-debug", action="store_true",
                    help="扫一轮：侧栏快照 + 打开会话气泡解析")
+    p.add_argument("--rotate-test", action="store_true",
+                   help="多会话轮询自测：逐个点开绑定会话再切回（不推送，只打日志）")
     args = p.parse_args()
 
     DSH, TOKEN, MY_NICK = args.dsh, args.token, args.nick
     POLL_SEC = max(2.0, args.poll)
-    TOOL_DIR = args.tools_dir
+    # 仓库布局用 mac-bin/，部署布局（插件目录重命名）用 bin/：两边都开箱即用
+    TOOL_DIR = args.tools_dir or (
+        os.path.join(here, "mac-bin") if os.path.isdir(os.path.join(here, "mac-bin"))
+        else os.path.join(here, "bin"))
 
     os.makedirs(STATE_DIR, exist_ok=True)
     log_path = os.path.join(STATE_DIR, "bridge.log")
@@ -818,6 +954,26 @@ def main():
         pass
 
     refresh_config()
+    if args.rotate_test:
+        PUSH_OFF = True
+        info = window_info()
+        if not info:
+            log("rotate-test：微信窗口不在")
+            return
+        _rows, tops = sidebar_tops(info, os.path.join(STATE_DIR, "wx_nav.png"))
+        names = [r["text"] for r in tops if len(norm(r.get("text"))) >= 2]
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                cfg = json.load(f)
+            bound = {norm(str(x.get("聊天") or "")) for x in (cfg.get("绑定") or []) if isinstance(x, dict)}
+            bound.discard("")
+        except Exception:
+            bound = set()
+        targets = [n for n in names if norm(n) in bound][:4]
+        log("rotate-test：绑定候选=%s" % targets)
+        n = visit_cycle(targets)
+        log("rotate-test 完成：访问 %d 个会话" % n)
+        return
     import threading
     threading.Thread(target=outbox_loop, args=(args.dry_send,), daemon=True).start()
     try:
