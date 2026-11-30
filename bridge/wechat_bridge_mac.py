@@ -871,6 +871,8 @@ def receive_loop(once=False, debug=False):
                   if now - float(v) < 180}
     if sidebar_snap:
         log("恢复状态：快照 %d 会话" % len(sidebar_snap))
+        # 启动预热：恢复的快照视为「已访问」，避免重启后把全部绑定会话当变化点逐个点开
+        visit_snap.update({norm(k): v for k, v in sidebar_snap.items()})
     empty_streak = 0
     while True:
         try:
