@@ -86,7 +86,7 @@ last_sidebar = {}    # 最近一轮侧栏快照（多会话调度器读）
 visit_snap = {}      # 上次访问周期后的侧栏快照（归一键 -> 预览），差分用
 VISIT_MIN_GAP = 15.0 # 两次多会话访问周期的最小间隔（秒）
 
-TIME_RE = re.compile(r"^((?:[01]?\d|2[0-3]):[0-5]\d|星期[一二三四五六日天]|昨天|前天|\d{1,2}/\d{1,2})$")
+TIME_RE = re.compile(r"^(?:(?:[01]?\d|2[0-3]):[0-5]\d|星期[一二三四五六日天]|昨天|前天|\d{1,2}/\d{1,2})(?:\s*(?:[01]?\d|2[0-3]):[0-5]\d)?$")  # 也拦「昨天17:44」这类日期+时间连写的时间分隔行
 NEWMSG_RE = re.compile(r"新消息$")
 
 
@@ -413,13 +413,16 @@ def parse_bubbles(rows, img_w, png=None, ox=0, oy=0):
         side = None
         sender = b.get("sender", "")
         if png:
-            mid_y = (b["rows"][0]["y"] + b["rows"][-1]["y"]) // 2 + 12
-            rgb = probe_color(png, ox + b["x_start"] + 4, oy + mid_y)
-            # 只把「绿」当正向证据：探针落在文字笔画/抗锯齿边时非绿属正常，若据非绿判 in
-            # 会把右侧长气泡误判成别人的 → 自己回声被当漏收回推（2026-11-28 实锤）。
-            # 非绿交几何兜底，最终还有 sent_texts 180s 全局回显闸兜底。
-            if rgb and is_wechat_green(rgb):
-                side = "out"
+            mid_y = (b["rows"][0]["y"] + b["rows"][-1]["y"]) // 2
+            # 探「气泡内边距条」（文字行两侧的纯底色带），不探文字行内：
+            # 旧探点 (x_start+4, 行中+12) 在单行短气泡上会砸进字 → 非绿 → 短回复被几何
+            # 兜底误判成 in（2026-12-01「终验OK」实锤）。左/右条任一绿 = out（正证据优先，
+            # 非绿才交几何兜底，最终还有 sent_texts 180s 回显闸兜底）。
+            for strip_x in (b["x_start"] - 8, b["x_end"] + 8):
+                rgb = probe_color(png, ox + strip_x, oy + mid_y, 4, 4)
+                if rgb and is_wechat_green(rgb):
+                    side = "out"
+                    break
         if side is None:
             if b["x_end"] > img_w * 0.935:
                 side = "out"
@@ -524,7 +527,7 @@ def send_via_ui(chat, text):
         rows = ocr_png(png)
         bubbles = parse_bubbles(slice_rows(rows, side_px, top, w_px, bot),
                                 w_px - side_px, png, side_px, top)
-        outs = norm("".join(t for side, t in bubbles if side == "out"))
+        outs = norm("".join(t for side, t, _s in bubbles if side == "out"))
         if want and want in outs:
             return True, "已发送（气泡复核命中）"
         inp = norm("".join((r.get("text") or "") for r in slice_rows(
