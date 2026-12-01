@@ -81,6 +81,11 @@ _last_reopen = 0.0   # 上次 reopen 尝试时刻
 last_open_title = "" # 当前读取的已打开会话标题（切换会话时重置指纹，不推历史）
 log_fd = None
 _SAVE_LOCK = threading.Lock()   # 状态写盘锁：采集循环与出站线程都写 ocr_state.json
+# UI 串行锁：点击/粘贴/回车/复核整个序列同一时刻只允许一个线程做。
+# 采集调度（visit_cycle）和出站（outbox_loop）并发操作 UI 会互相打断——
+# 轻则发送复核假阴，重则剪贴板贴进错误会话（2026-12-01 15:05 实测并发窗口）。
+# RLock：send 路径持锁时调 open_chat_by_click，同线程重入不死锁。
+_UI_LOCK = threading.RLock()
 PUSH_OFF = False     # rotate-test 自测模式：只点开采集、不推送
 last_sidebar = {}    # 最近一轮侧栏快照（多会话调度器读）
 visit_snap = {}      # 上次访问周期后的侧栏快照（归一键 -> 预览），差分用
@@ -108,6 +113,23 @@ def run(cmd, timeout=60):
         return r.returncode, r.stdout, r.stderr
     except Exception as e:
         return -1, "", repr(e)
+
+
+def click_at(x_pt, y_pt):
+    """屏幕点坐标合成左键点击（move→down→up）。优先 pyobjc CGEvent；缺库退回自带
+    wx_click 二进制（Swift+CoreGraphics）——裸 python3 也能驱动多会话调度。
+    坑（2026-12-01 实测）：osascript「System Events click at」在微信上必报 -25208，
+    这条路是死的，别再试。"""
+    if _HAVE_CG:
+        for ev in (kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp):
+            CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(None, ev, CGPoint(x_pt, y_pt), 0))
+            time.sleep(0.05)
+        return True
+    tool = os.path.join(TOOL_DIR, "wx_click")
+    if os.path.isfile(tool) and os.access(tool, os.X_OK):
+        rc, _o, _e = run([tool, "%.1f" % x_pt, "%.1f" % y_pt], timeout=15)
+        return rc == 0
+    return False
 
 
 # ---------------- HTTP ----------------
@@ -445,6 +467,11 @@ def frontmost_app():
 
 
 def send_via_ui(chat, text):
+    with _UI_LOCK:   # 从读标题到回车复核整段独占：贴错会话比发不出严重得多
+        return _send_via_ui(chat, text)
+
+
+def _send_via_ui(chat, text):
     """发送到「当前已打开的会话」（禁用搜索链路）+ OCR 双重验证。
     坑（2026-11-27 第 12 次实测）：4.2.0 的 Cmd+F 搜索→回车必然落进搜一搜网页且面板关不掉
     （只能重启=登出），所以发送绝不碰搜索；目标会话没打开就直接失败。
@@ -460,7 +487,16 @@ def send_via_ui(chat, text):
         return False, "没有已打开的会话——请先在微信里打开「%s」" % chat
     nc, nt = norm(chat), norm(title)
     if nc not in nt and nt not in nc:
-        return False, "目标会话「%s」未打开（当前打开：「%s」）" % (chat, title)
+        # 目标会话没开着：先点侧栏打开再发。调度器刚把窗口切去别的会话时回复不再失败；
+        # 「主动搭话」发到主人私聊、设置页 test-send 也走这条。
+        # 坑（2026-12-01 生产实锤 14:13:59）：AI 回复到达时窗口停在「AI学习」→ ✗ 未打开，回复丢失。
+        info0 = window_info()
+        if not (info0 and open_chat_by_click(chat, info0)):
+            return False, "目标会话「%s」未打开且点侧栏未命中（当前打开：「%s」）" % (chat, title)
+        time.sleep(0.3)
+        title2, _ = read_open_chat(window_info() or info, os.path.join(STATE_DIR, "wx_send0.png"))
+        if not title2 or (nc not in norm(title2) and norm(title2) not in nc):
+            return False, "点击打开「%s」后标题未确认（读到「%s」），拒绝盲发" % (chat, title2)
 
     prev_app = frontmost_app()
     run(["open", "-a", "WeChat"], timeout=15)
@@ -540,9 +576,141 @@ def send_via_ui(chat, text):
     if ok is False:
         time.sleep(1.5)   # 二次机会：等渲染/OCR 稳定再核一轮
         ok, 说 = _verify()
+    if ok is not False:
+        _arm_screen_seen(chat)   # 回声武装：自家气泡（含图片内嵌文字）直接标已读
     if ok is None:
         return True, "已发送（无法截窗复核）"
     return ok, 说
+
+
+# ---------------- 出站图片（2026-12-01 实测通：剪贴板 PNGf → Cmd+V → 回车 → 气泡复核） ----------------
+
+def _region_probe(info, png, x0_pt, y0_pt, x1_pt, y1_pt, step_pt=30):
+    """消息区/输入区网格取色指纹（图片气泡无 OCR 文本，只能靠像素差分验证）。"""
+    s = float(info.get("scale") or 2.0)
+    sig = []
+    x = x0_pt
+    while x <= x1_pt:
+        y = y0_pt
+        while y <= y1_pt:
+            sig.append(probe_color(png, int(x * s), int(y * s), int(6 * s), int(6 * s)))
+            y += step_pt
+        x += step_pt
+    return sig
+
+
+def _probe_diff(a, b):
+    if not a or len(a) != len(b):
+        return 0.0
+    return sum(1 for x, y in zip(a, b) if x != y) / len(a)
+
+
+def _fetch_image(src):
+    """出站图片源归一：本机路径直接用；http(s) 先落盘（host 的 markdown 图是本机 HTTP 地址，
+    Windows 版同语义）；file:// 去头。返回 (本地路径, 错误)。"""
+    src = str(src or "").strip()
+    if src.startswith("file://"):
+        src = urllib.request.url2pathname(src[7:])
+    if src.startswith(("http://", "https://")):
+        try:
+            local = os.path.join(STATE_DIR, "wx_out_img_%d.png" % int(time.time() * 1000))
+            with urllib.request.urlopen(src, timeout=20) as r, open(local, "wb") as f:
+                f.write(r.read())
+            return local, ""
+        except Exception as e:
+            return "", repr(e)
+    return src, ""
+
+
+def send_image_via_ui(chat, src):
+    with _UI_LOCK:
+        return _send_image_via_ui(chat, src)
+
+
+def _send_image_via_ui(chat, src):
+    """发一张本地/本机 HTTP 图片到目标会话。安全闸与 send_via_ui 同源：
+    目标必须开着（不在就点侧栏打开）、前台必须是微信、粘贴必须落进输入框。"""
+    path, err = _fetch_image(src)
+    if err:
+        return False, "图片下载失败：" + err
+    if not os.path.isfile(path):
+        return False, "图片不存在：%s" % path
+    info = window_info()
+    if not info:
+        return False, "微信主窗口不存在"
+    png = os.path.join(STATE_DIR, "wx_send0.png")
+    title, _ = read_open_chat(info, png)
+    if not title:
+        return False, "没有已打开的会话——请先在微信里打开「%s」" % chat
+    nc, nt = norm(chat), norm(title)
+    if nc not in nt and nt not in nc:
+        info0 = window_info()
+        if not (info0 and open_chat_by_click(chat, info0)):
+            return False, "目标会话「%s」未打开且点侧栏未命中（当前打开：「%s」）" % (chat, title)
+        time.sleep(0.3)
+        title2, _ = read_open_chat(window_info() or info, png)
+        if not title2 or (nc not in norm(title2) and norm(title2) not in nc):
+            return False, "点击打开「%s」后标题未确认（读到「%s」），拒绝盲发" % (chat, title2)
+
+    prev_app = frontmost_app()
+    run(["open", "-a", "WeChat"], timeout=15)
+    time.sleep(0.8)
+    front = frontmost_app()
+    if not front or ("微信" not in front and "WeChat" not in front):
+        return False, "无法把微信带到前台（当前前台：%s），拒绝盲发" % (front or "未知")
+
+    info2 = window_info() or info
+    s = float(info2.get("scale") or 2.0)
+    w_pt, h_pt = int(info2["w"]), int(info2["h"])
+    side = 312
+    png0 = os.path.join(STATE_DIR, "wx_img0.png")
+    if not capture_window(info2.get("windowid", 0), png0):
+        return False, "发送前截窗失败"
+    inp_grid = _region_probe(info2, png0, side + 30, h_pt - 130, w_pt - 40, h_pt - 40, 25)
+    msg_grid = _region_probe(info2, png0, side + 30, 100, w_pt - 30, h_pt - 160, 30)
+
+    rc, _o, oerr = run(["osascript", "-e",
+                        'set the clipboard to (read (POSIX file "%s") as «class PNGf»)' % path],
+                       timeout=15)
+    if rc != 0:
+        return False, "图片写剪贴板失败：" + oerr.strip()[:80]
+    muted_until[norm(chat)] = time.time() + 30   # 先武装防回环再回车；图片比文本多给 10s：
+    sent_texts["[图片:%s]" % norm(path)] = time.time()   # 图片气泡内的文字没法预知（OCR 读的是图里内容），只能靠静默窗挡回声
+    run(["osascript", "-e", 'tell application "System Events" to keystroke "v" using command down'],
+        timeout=15)
+    time.sleep(1.0)
+    png1 = os.path.join(STATE_DIR, "wx_img1.png")
+    if not capture_window(info2.get("windowid", 0), png1):
+        return False, "粘贴后截窗失败"
+    if _probe_diff(inp_grid, _region_probe(info2, png1, side + 30, h_pt - 130, w_pt - 40, h_pt - 40, 25)) < 0.05:
+        # 粘贴没落进输入框（焦点被劫持）：清场，绝不发送（同文本路径，禁 Esc）
+        run(["osascript", "-e",
+             'tell application "System Events"\n'
+             'keystroke "a" using command down\n'
+             'delay 0.2\n'
+             'key code 51\n'
+             'end tell'], timeout=15)
+        return False, "粘贴未落入输入框（焦点被劫持），已放弃发送"
+    run(["osascript", "-e", 'tell application "System Events" to key code 36'], timeout=15)
+    time.sleep(1.3)
+    if prev_app and "微信" not in prev_app and "WeChat" not in prev_app:
+        run(["open", "-a", prev_app], timeout=15)
+    png2 = os.path.join(STATE_DIR, "wx_img2.png")
+    if not capture_window(info2.get("windowid", 0), png2):
+        _arm_screen_seen(chat)
+        return True, "已发送（无法截窗复核）"
+    d_msg = _probe_diff(msg_grid, _region_probe(info2, png2, side + 30, 100, w_pt - 30, h_pt - 160, 30))
+    d_inp = _probe_diff(inp_grid, _region_probe(info2, png2, side + 30, h_pt - 130, w_pt - 40, h_pt - 40, 25))
+    if d_msg >= 0.03 or d_inp >= 0.03:
+        _arm_screen_seen(chat)
+        return True, "已发送（像素复核：消息区变化 %.2f）" % d_msg
+    time.sleep(1.5)   # 二次机会：等渲染稳定再核一轮
+    png3 = os.path.join(STATE_DIR, "wx_img3.png")
+    if capture_window(info2.get("windowid", 0), png3) and \
+            _probe_diff(msg_grid, _region_probe(info2, png3, side + 30, 100, w_pt - 30, h_pt - 160, 30)) >= 0.03:
+        _arm_screen_seen(chat)
+        return True, "已发送（像素复核二查命中）"
+    return False, "发送未确认：消息区/输入区像素均未变化"
 
 
 def outbox_loop(dry_send):
@@ -556,20 +724,30 @@ def outbox_loop(dry_send):
             for item in r.get("消息") or []:
                 chat = str(item.get("chat") or "").strip()
                 text = str(item.get("text") or "").strip()
-                if not chat or not text:
+                images = [str(p).strip() for p in (item.get("images") or []) if str(p).strip()]
+                if not chat or (not text and not images):
                     continue
                 if dry_send:
-                    res = {"ok": True, "说": "[dry] " + text[:40]}
-                    log("[dry-send] → %s：%s" % (chat, text[:40]))
+                    res = {"ok": True, "说": "[dry] " + (text[:40] or "+%d图" % len(images))}
+                    log("[dry-send] → %s：%s" % (chat, res["说"]))
                 else:
-                    ok, 说 = send_via_ui(chat, text)
+                    ok, 说 = send_via_ui(chat, text) if text else (True, "")
+                    for p in images:
+                        if not ok:
+                            break
+                        ok_i, 说_i = send_image_via_ui(chat, p)
+                        ok, 说 = ok_i, ((说 + "｜" if 说 else "") + 说_i)
+                    if ok and images:
+                        说 = (说 + "｜" if 说 else "") + "+%d图" % len(images)
                     res = {"ok": ok, "说": 说}
-                    log("%s → %s：%s" % ("✓" if ok else "✗", chat, text[:40]))
+                    log("%s → %s：%s%s" % ("✓" if ok else "✗", chat, text[:40],
+                                           (" +%d图" % len(images)) if images else ""))
                 if res["ok"]:
-                    sent_echo[(chat, norm(text))] = time.time()
+                    if text:
+                        sent_echo[(chat, norm(text))] = time.time()
+                        sent_texts[norm(text)] = time.time()
                     muted_until[norm(chat)] = time.time() + 15
                     # 全局回显键：标题 OCR 变体（「李健主号」/「李健 主号」）互换也能拦住
-                    sent_texts[norm(text)] = time.time()
                     save_state()   # 立刻持久化回显键：重启窗口内也不丢（防重启后回声重推）
                 http_json("/dsh-wechat-bridge/outbox/ack", {
                     "ok": bool(res["ok"]),
@@ -582,6 +760,53 @@ def outbox_loop(dry_send):
 
 # ---------------- 采集主循环 ----------------
 # （scan_sidebar 已并入 receive_once 的全窗 OCR 单次切片，避免二次识别）
+
+def _arm_screen_seen(chat):
+    """发送成功后的回声武装：按颜色找出「绿色气泡」的行带，把这些行带里的 OCR 文本标为已读。
+    图片气泡内嵌文字 OCR 不可预知，sent_texts 拦不住（2026-12-01 实锤：图里数字串被当来报）。
+    几何区分 in/out 在微信 4.2 浅色模式下不可靠（满宽绿泡文本起点与来报同为 ~765px，
+    2026-12-01 截图实锤），但绿色分得死：探针列 900-1290px 任一命中绿 = 自家气泡行带；
+    来报灰白泡永远探不到绿，不会错杀静默窗内进来的真消息。"""
+    try:
+        info = window_info()
+        if not info:
+            return
+        png = os.path.join(STATE_DIR, "wx_arm.png")
+        if not capture_window(info.get("windowid", 0), png):
+            return
+        s = float(info.get("scale") or 2.0)
+        h_pt = int(info["h"])
+        top_px, bot_px = int(88 * s), int((h_pt - 140) * s)
+        rows = [r for r in ocr_png(png)
+                if top_px <= int(r.get("y") or 0) < bot_px and int(r.get("x") or 0) >= 624]
+        if not rows:
+            return
+        green_band = {}
+        for r in rows:   # 每条 OCR 行的行带在 5 个探针列上取色，任一列绿 = 自家泡
+            y, h = int(r.get("y") or 0), int(r.get("h") or 0)
+            key = y // 20
+            green = False
+            for gx in (900, 1000, 1100, 1200, 1290):
+                rgb = probe_color(png, gx, max(0, y + h // 2 - 6), 12, 12)
+                if rgb and is_wechat_green(rgb):
+                    green = True
+                    break
+            green_band[key] = green_band.get(key, False) or green
+        ckey = norm(chat)
+        dq = seen_bubbles.setdefault(ckey, deque(maxlen=40))
+        n = 0
+        for r in rows:
+            t = norm(r.get("text"))
+            if t and green_band.get(int(r.get("y") or 0) // 20) and t not in dq:
+                dq.append(t)
+                n += 1
+        if n:
+            save_state()
+            log("回声闸：已把 %d 条绿泡行带文本标为已读" % n)
+    except Exception as e:
+        log("⚠ 回声武装失败（不影响发送）：", repr(e))
+
+
 def slice_rows(rows, x0, y0, x1, y1):
     """全窗 OCR 行按 px 区域切片（左闭右开），坐标平移为区域相对。"""
     out = []
@@ -702,13 +927,21 @@ def at_me_in(text):
 
 
 def deliver(title, text, sender, gate=True, is_group=None):
-    """按会话类型补齐群语义后推送（chatType / atMe / 群上下文 / 群频率）。
-    gate=False 用于停机漏收补推：补的是已经发生的事实，不该被频率闸吞掉。"""
+    """按会话类型补齐群语义后推送（chatType / atMe / 群上下文 / 群频率 / 主人 / 屏蔽）。
+    gate=False 用于停机漏收补推：补的是已经发生的事实，不被频率闸吞掉（屏蔽仍拦）。
+    对齐 Windows 版：①屏蔽名单在消息级拦（is_blocked 同语义）；②群里主人说话算点名，
+    不走频率闸（windows L2135 is_master → at_me）。"""
+    if str(title or "") in (CFG.get("屏蔽") or []):
+        log("屏蔽名单：「%s」不推送、不进对话" % title)
+        return False
     if is_group is None:
         is_group = is_group_chat(title)
     at_me = False
     if is_group:
-        at_me = at_me_in(text)
+        sender_nk = norm(sender or "")
+        at_me = at_me_in(text) or bool(sender_nk) and (
+            sender_nk in {norm(x) for x in (CFG.get("主人") or [])}
+            or sender_nk in {norm(a) for a in ALIASES})
         if not at_me and gate and not group_rate_ok(title):
             return False
         text = group_context(norm(title), int(CFG.get("群上下文条数") or 0)) + (
@@ -765,17 +998,22 @@ def sidebar_tops(info, png):
 
 
 def open_chat_by_click(target, info):
+    with _UI_LOCK:   # 点击序列必须独占 UI：调度/发送/自动开窗共用这一把锁
+        return _open_chat_by_click(target, info)
+
+
+def _open_chat_by_click(target, info):
     """点侧栏行打开会话（合成点击，屏幕点坐标=窗口原点+像素/scale）。OCR 标题校验，失败重试一次。"""
-    if not _HAVE_CG:
-        return False
     tnorm = norm(target)
     for _attempt in (1, 2):
         rows, tops = sidebar_tops(info, os.path.join(STATE_DIR, "wx_nav.png"))
         if rows is None:
             time.sleep(0.5)
             continue
-        row = next((r for r in tops
-                    if len(norm(r.get("text"))) >= 2 and norm(r.get("text")).startswith(tnorm)), None)
+        cand = [r for r in tops if len(norm(r.get("text"))) >= 2]
+        # 精确匹配优先、startswith 兜底：防「李健」误中「李健主号」（搜一搜防毒教训：绝不盲点）
+        row = next((r for r in cand if norm(r.get("text")) == tnorm), None) \
+            or next((r for r in cand if norm(r.get("text")).startswith(tnorm)), None)
         if row is None:
             return False
         run(["osascript", "-e", 'tell application "WeChat" to activate'])
@@ -783,9 +1021,9 @@ def open_chat_by_click(target, info):
         s = float(info.get("scale") or 2.0)
         x_pt = float(info["x"]) + 150 / s
         y_pt = float(info["y"]) + (row["y"] + row["h"] / 2) / s
-        for ev in (kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp):
-            CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(None, ev, CGPoint(x_pt, y_pt), 0))
-            time.sleep(0.05)
+        if not click_at(x_pt, y_pt):
+            log("↔ 无可用点击原语（缺 pyobjc 且 wx_click 不在），跳过切换")
+            return False
         time.sleep(0.9)
         png2 = os.path.join(STATE_DIR, "wx_nav2.png")
         if capture_window(info.get("windowid", 0), png2):
@@ -828,23 +1066,25 @@ def visit_cycle(cands):
         info = window_info()
         if not info:
             break
-        if open_chat_by_click(name, info):
-            time.sleep(0.5)
-            try:
-                receive_once()
-            except Exception as e:
-                log("访问「%s」采集出错：", name, repr(e))
-            done += 1
-            time.sleep(0.8)
+        with _UI_LOCK:   # 点开→采集必须原子：出站线程中途插进来会把屏幕切走，消息张冠李戴
+            if open_chat_by_click(name, info):
+                time.sleep(0.5)
+                try:
+                    receive_once()
+                except Exception as e:
+                    log("访问「%s」采集出错：", name, repr(e))
+                done += 1
+                time.sleep(0.8)
         visit_snap[norm(name)] = last_sidebar.get(name, "")
     if origin and last_open_title != origin:
         info = window_info()
-        if info and open_chat_by_click(origin, info):
-            time.sleep(0.5)
-            try:
-                receive_once()
-            except Exception:
-                pass
+        with _UI_LOCK:
+            if info and open_chat_by_click(origin, info):
+                time.sleep(0.5)
+                try:
+                    receive_once()
+                except Exception:
+                    pass
     for name, preview in last_sidebar.items():
         visit_snap[norm(name)] = preview
     return done
@@ -918,7 +1158,7 @@ def receive_once(debug=False):
             for t in newly:   # 群上下文原料 + 群日记：只在「新读到的」上记，避免每轮重复
                 if not ring or ring[-1] != t:
                     ring.append(t)
-            if is_group and CFG.get("日记"):
+            if is_group and CFG.get("日记") and title not in (CFG.get("屏蔽") or []):
                 for t in newly:
                     diary_append(title, time.time(), sender_of.get(norm(t), ""), t)
         if ckey != last_open_title:
@@ -933,9 +1173,15 @@ def receive_once(debug=False):
                           if norm(t) not in seen
                           and now - sent_texts.get(norm(t), 0) >= 180
                           ] if seen_bubbles else []
-            for t in incoming:
-                if norm(t) not in seen:
-                    seen.append(norm(t))
+            if now < muted_until.get(ckey, 0):
+                # 静默窗内（刚发过文本/图片，屏幕上还是自家内容）：不补推、也不把新气泡标 seen，
+                # 留给静默窗过后的 fresh 路径自然收（最多延迟 ~30s，绝不丢）。
+                # 2026-12-01 实锤：发图 4s 后切会话，图内 OCR 文字被当「停机漏收」推回 DSH。
+                backlogged = []
+            else:
+                for t in incoming:
+                    if norm(t) not in seen:
+                        seen.append(norm(t))
             if backlogged:
                 log("采集会话：「%s」｜ 发现 %d 条停机漏收，补推" % (title, len(backlogged)))
                 for t in backlogged[-3:]:
@@ -1018,6 +1264,63 @@ def receive_loop(once=False, debug=False):
 
 # ---------------- 入口 ----------------
 
+def doctor():
+    """环境自检（--doctor）：权限 / 工具 / 窗口 / OCR / 配置 / 连通性一次体检。
+    全过退出 0，任一不过退出 1——装机、排查、watchdog 前置检查都用它。"""
+    checks = []
+
+    def ck(name, ok, note=""):
+        checks.append(bool(ok))
+        print("%s %s%s" % ("✅" if ok else "❌", name, ("｜" + str(note)) if note else ""))
+
+    tools_ok = all(os.path.isfile(os.path.join(TOOL_DIR, t)) for t in ("wx_winid", "wx_ocr"))
+    ck("自带工具（wx_winid/wx_ocr）", tools_ok, TOOL_DIR or "（工具目录未解析）")
+    info = window_info()
+    ck("微信主窗口", bool(info),
+       ("%s @(%s,%s) %sx%s scale%s" % (info.get("windowid"), info.get("x"), info.get("y"),
+                                       info.get("w"), info.get("h"), info.get("scale")) if info
+        else "没找到（微信开了吗）"))
+    os.makedirs(STATE_DIR, exist_ok=True)
+    png = os.path.join(STATE_DIR, "wx_doctor.png")
+    cap = bool(info) and capture_window(info.get("windowid", 0), png)
+    ck("屏幕录制权限（截窗）", cap,
+       "" if cap else "失败 → 系统设置 → 隐私与安全性 → 屏幕录制，勾选运行本桥的终端/DSH")
+    rows = ocr_png(png) if cap else []
+    ck("OCR（wx_ocr）", bool(rows), ("%d 行文本" % len(rows)) if rows else "无输出")
+    title = ""
+    if cap and info:
+        title, _b = read_open_chat(info, png)
+    ck("读已打开会话", bool(title), title or "读不到标题（搜索面板开着/窗口异常）")
+    click_tool = os.path.join(TOOL_DIR, "wx_click")
+    click_ok = _HAVE_CG or (os.path.isfile(click_tool) and os.access(click_tool, os.X_OK))
+    ck("点击原语（多会话调度）", click_ok,
+       "pyobjc CGEvent" if _HAVE_CG else ("wx_click" if click_ok else "缺 pyobjc 且无 wx_click"))
+    r = http_json("/dsh-wechat-bridge/state")
+    st = isinstance(r, dict) and r.get("ok")
+    ck("DSH 连通", bool(st), DSH + ("" if st else " → " + str((r or {}).get("说") or "无响应")))
+    cfg_ok = False
+    nb, 默认 = 0, ""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            c = json.load(f)
+        nb = len([x for x in (c.get("绑定") or []) if isinstance(x, dict)
+                  and str(x.get("聊天") or "").strip() and str(x.get("会话") or "").strip()])
+        默认 = str(c.get("默认会话") or "").strip()
+        cfg_ok = True
+    except Exception:
+        pass
+    ck("配置与绑定", cfg_ok and (nb > 0 or bool(默认)),
+       ("%d 条绑定%s" % (nb, ("｜默认会话 " + 默认) if 默认 else "")) if cfg_ok else "配置文件读不到")
+    r2 = http_json("/dsh-wechat-bridge/bridge/status")
+    running = isinstance(r2, dict) and r2.get("运行中") is True
+    ck("host 桥进程登记", running,
+       "" if running else "host 认为桥没在跑（watchdog 会在 60s 内拉起，或设置页手动启动）")
+    bad = [i for i, ok in enumerate(checks) if not ok]
+    print("\n自检结果：%d/%d 通过%s" % (len(checks) - len(bad), len(checks),
+                                       "" if not bad else "（❌ 项见上）"))
+    return 0 if not bad else 1
+
+
 def main():
     global DSH, TOKEN, POLL_SEC, MY_NICK, log_fd, TOOL_DIR, PUSH_OFF
     here = os.path.dirname(os.path.abspath(__file__))
@@ -1036,6 +1339,8 @@ def main():
                    help="扫一轮：侧栏快照 + 打开会话气泡解析")
     p.add_argument("--rotate-test", action="store_true",
                    help="多会话轮询自测：逐个点开绑定会话再切回（不推送，只打日志）")
+    p.add_argument("--doctor", action="store_true",
+                   help="环境自检：权限/工具/窗口/OCR/配置/连通性，全过退出 0")
     args = p.parse_args()
 
     DSH, TOKEN, MY_NICK = args.dsh, args.token, args.nick
@@ -1054,6 +1359,9 @@ def main():
     except Exception:
         pass
     log_fd = open(log_path, "a", encoding="utf-8")
+
+    if args.doctor:
+        sys.exit(doctor())
 
     keep_awake = None
     if not args.no_keep_awake:
@@ -1077,6 +1385,22 @@ def main():
         pass
 
     refresh_config()
+    # 群里主人说话=点名（Windows 同语义）：把设置页「主人」并进别名表，OCR 变体也不劈态
+    for _m in CFG.get("主人") or []:
+        if _m and _m not in ALIASES:
+            ALIASES.append(_m)
+    click_note = "pyobjc CGEvent" if _HAVE_CG else \
+        ("wx_click 二进制" if os.path.isfile(os.path.join(TOOL_DIR, "wx_click")) else "无")
+    log("点击原语：%s（多会话调度/自动开窗依赖它）" % click_note)
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            _cfg = json.load(f)
+        _nb = len([x for x in (_cfg.get("绑定") or []) if isinstance(x, dict)
+                   and str(x.get("聊天") or "").strip() and str(x.get("会话") or "").strip()])
+        if not _nb and not str(_cfg.get("默认会话") or "").strip():
+            log("⚠ 没有任何绑定、也没设默认会话——微信消息进来也无处可去（去设置页「绑定」一栏配置）")
+    except Exception:
+        pass
     log("配置：群上下文 %d 条｜日记 %s｜群频率 间隔%.0fs/上限%.0f｜主人 %s｜屏蔽 %d 个" % (
         int(CFG.get("群上下文条数") or 0), "开" if CFG.get("日记") else "关",
         CFG.get("群回复间隔秒") or 0, CFG.get("群每小时上限") or 0,
