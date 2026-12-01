@@ -88,6 +88,11 @@ _SAVE_LOCK = threading.Lock()   # 状态写盘锁：采集循环与出站线程�
 _UI_LOCK = threading.RLock()
 PUSH_OFF = False     # rotate-test 自测模式：只点开采集、不推送
 last_sidebar = {}    # 最近一轮侧栏快照（多会话调度器读）
+img_sigs = {}        # 会话 -> 图片气泡签名 deque（入站图片去重）
+img_last_push = {}   # 会话 -> 上次入站图片推送时刻 ms（45 秒冷却，防 AI 回复引起 bbox 变化连环触发）
+last_pasted = {}     # 会话 -> 上次尝试粘贴进输入框的文本（规整）。残文识别：
+                     # 发送前输入框内容与它相符=自己上次的残文，可安全清场；
+                     # 对不上可能是用户草稿，拒发且绝不清场（防误删）
 visit_snap = {}      # 上次访问周期后的侧栏快照（归一键 -> 预览），差分用
 VISIT_MIN_GAP = 15.0 # 两次多会话访问周期的最小间隔（秒）
 
@@ -195,7 +200,8 @@ def save_state():
                     "seen": {k: list(v) for k, v in seen_bubbles.items()},
                     "sent_texts": {k: v for k, v in sent_texts.items()
                                    if now - v < 180},
-                }, f, ensure_ascii=False)
+                    "last_pasted": last_pasted,   # 残文识别跨重启：不然重启后输入框残文
+                }, f, ensure_ascii=False)         # 会被当用户草稿，所有发送被拒（R8 实锤）
         except Exception as e:
             log("⚠ 状态保存失败：", repr(e))
 
@@ -217,14 +223,31 @@ def reopen_wechat():
     """微信主窗口被关掉时（进程在、窗口无），把主窗口拉回来。
     坑（2026-11-28 实测）：`open -a WeChat` 对已运行但无窗的微信只激活、**不重建窗口**
     （桥连试 3 次 rc=0 但窗口始终没回来）；重建窗口必须走 osascript 的 reopen Apple Event。
-    osascript activate/reopen 失败要打出原因（TCC 拒绝时 rc!=0，别静默）。"""
+    坑（2026-12-01 23:10-23:24 实锤）：reopen 连续 14 分钟 rc=0 但窗口始终没回来且日志
+    看不出成败——升级链：reopen → 验证 → open -a → 验证 → 还不行就明说「请人工打开
+    微信（可能停在扫码登录）」，别再让日志干转。"""
+    def _window_back():
+        info = window_info()
+        return info.get("windowid") if info else None
+
     rc, _, err = run(["osascript", "-e", 'tell application "WeChat" to reopen',
                       "-e", 'tell application "WeChat" to activate'], timeout=15)
     if rc != 0:
         log("⚠ osascript reopen/activate 失败 rc=%s %s" % (rc, (err or "").strip()[:120]))
-        rc2, _, err2 = run(["open", "-a", "WeChat"], timeout=15)
-        if rc2 != 0:
-            log("⚠ open -a WeChat 兜底也失败 rc=%s %s" % (rc2, (err2 or "").strip()[:120]))
+    time.sleep(3)
+    wid = _window_back()
+    if wid:
+        log("reopen 成功：窗口回来了（windowid=%s）" % wid)
+        return
+    rc2, _, err2 = run(["open", "-a", "WeChat"], timeout=15)
+    if rc2 != 0:
+        log("⚠ open -a WeChat 兜底也失败 rc=%s %s" % (rc2, (err2 or "").strip()[:120]))
+    time.sleep(6)
+    wid = _window_back()
+    if wid:
+        log("open -a 兜底成功：窗口回来了（windowid=%s）" % wid)
+    else:
+        log("⚠ 窗口仍不在（reopen+open -a 都试过）——可能停在扫码登录或微信未登录，请人工打开微信；桥会继续每轮重试")
 
 
 def capture_window(winid, out_png):
@@ -504,37 +527,121 @@ def _send_via_ui(chat, text):
     front = frontmost_app()
     if not front or ("微信" not in front and "WeChat" not in front):
         return False, "无法把微信带到前台（当前前台：%s），拒绝盲发" % (front or "未知")
-    try:
-        subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=10)
-    except Exception as e:
-        return False, "剪贴板写入失败：" + repr(e)
-    run(["osascript", "-e",
-         'tell application "System Events" to keystroke "v" using command down'],
-        timeout=15)
-    time.sleep(0.8)
 
-    # 验证粘贴落进输入框（绝不盲回车；全窗 OCR + 切片，紧裁剪会降精度）
-    info2 = window_info() or info
-    png2 = os.path.join(STATE_DIR, "wx_send1.png")
-    if not capture_window(info2.get("windowid", 0), png2):
-        return False, "粘贴后截窗失败"
-    s2 = float(info2.get("scale") or 2.0)
-    rows2 = ocr_png(png2)
-    inp = norm("".join((r.get("text") or "") for r in slice_rows(
-        rows2, int(312 * s2), int((int(info2["h"]) - 145) * s2),
-        int(info2["w"] * s2), int(info2["h"] * s2))))
-    want = norm(text)[:10]
-    if want and want not in inp:
-        # 粘贴落错地方：清场（全选删除），绝不发送。
-        # 坑（2026-11-28 实测）：Esc(key code 53) 会把微信主窗口整个关掉（窗口对象销毁，
-        # open -a 都唤不回来，只能 osascript reopen）—— 清场绝不碰 Esc。
+    def _click_input():
+        """点击输入框中心钉住键盘焦点。坑（2026-12-01 23:30 实锤）：激活≠输入焦点——
+        用户正在用机时焦点随时被抢，Cmd+V 落点随机（可能进搜索框/根本不落）。
+        先点输入框（几何固定：消息区下方 h-145..h）让粘贴有确定落点。"""
+        info_c = window_info() or info
+        s_c = float(info_c.get("scale") or 2.0)
+        cx = float(info_c["x"]) + (312 + int(info_c["w"])) / 2.0
+        cy = float(info_c["y"]) + int(info_c["h"]) - 90
+        click_at(cx, cy)
+        time.sleep(0.35)
+
+    def _paste_clip():
+        try:
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=10)
+        except Exception as e:
+            return False, "剪贴板写入失败：" + repr(e)
+        # 按键前最后一瞬再验前台+再点输入框：预检查 OCR 那几秒焦点可能已被用户抢走
+        # （2026-12-02 00:47 R5 实锤：贴完输入框还是空占位符=Cmd+V 落空）。宁慢不误贴。
+        front = frontmost_app()
+        if not front or ("微信" not in front and "WeChat" not in front):
+            return False, "按键前前台已不是微信（%s），放弃粘贴" % (front or "未知")
+        _click_input()
+        run(["osascript", "-e",
+             'tell application "System Events" to keystroke "v" using command down'],
+            timeout=15)
+        time.sleep(1.0)
+        return True, ""
+
+    def _clear_input():
+        """清空输入框。只允许在「焦点已钉在输入框」的路径上调用：
+        刚点过输入框，或输入框内容确认是我们自己上次的残文。"""
         run(["osascript", "-e",
              'tell application "System Events"\n'
              'keystroke "a" using command down\n'
              'delay 0.2\n'
              'key code 51\n'
              'end tell'], timeout=15)
-        return False, "粘贴未落入输入框（焦点被劫持），已放弃发送"
+        time.sleep(0.3)
+
+    def _inp_text():
+        """OCR 输入框切片文本（滤掉「发送」按钮字样）。None=截窗失败。"""
+        info2 = window_info() or info
+        png2 = os.path.join(STATE_DIR, "wx_send1.png")
+        if not capture_window(info2.get("windowid", 0), png2):
+            return None
+        s2 = float(info2.get("scale") or 2.0)
+        rows2 = ocr_png(png2)
+        txt = norm("".join((r.get("text") or "") for r in slice_rows(
+            rows2, int(312 * s2), int((int(info2["h"]) - 145) * s2),
+            int(info2["w"] * s2), int((int(info2["h"]) - 45) * s2))
+            if (r.get("text") or "").strip() != "发送"))
+        # 空框占位提示也是文字，会被当成草稿/拖长长度判定（2026-12-02 00:40 R4 实锤）：
+        for ph in ("长按鼠标", "语音输入", "按住说话"):
+            txt = txt.replace(ph, "")
+        return txt
+
+    # ① 粘贴前先看输入框：上次自己的残文 → 安全清场；未知内容（可能是用户草稿）→ 拒发
+    #    坑（2026-12-01 23:48 R3 实锤）：失败残留不清场会堵死后续所有发送
+    _click_input()
+    cur = _inp_text()
+    if cur is None:
+        return False, "发送前截窗失败，无法确认输入框状态，拒绝盲发"
+    if cur:
+        lp = last_pasted.get(nc, "")
+        if lp and (lp in cur or cur in lp):
+            _clear_input()   # 自己上次的残文，清场安全
+            log("清掉上次发送残留的输入框残文（%d 字）" % len(cur))
+        else:
+            return False, "输入框有未发送内容（%d 字，可能是你的草稿），已拒发且未动它；清空后我再发" % len(cur)
+
+    # ② 粘贴 + 分级验证：先复查（渲染慢一拍很常见，2026-12-01 23:43 实锤 0.8s 就误判），
+    #    确实没贴上才清场重贴一次
+    ok_paste, err = _paste_clip()
+    if not ok_paste:
+        return False, err
+    want = norm(text)[:10]
+
+    def _verify_paste():
+        """验证粘贴落进输入框且没裹挟别的内容。True / False / None(截窗失败)。
+        长度跟【全文】比：输入框里是完整文本（比 10 字前缀长是正常的），
+        超过全文+容差才算裹挟了草稿/残文（2026-12-02 00:52 R7 实锤：拿前缀比长度
+        会把每一次成功粘贴都误判成失败）。"""
+        cur2 = _inp_text()
+        if cur2 is None:
+            return None
+        full = norm(text)
+        # 首尾双锚点：输入框行数有限，长文本会滚出视野只显末尾（2026-12-02 01:37 实锤：
+        # 带链接的长回复只显尾行 → 拿开头 10 字比对必失败）。任一锚点命中即可。
+        tail = full[-12:]
+        hit = (want and want in cur2) or (len(tail) >= 6 and tail in cur2)
+        if hit:
+            return len(cur2) <= max(len(full) + 8, 30)   # 超长=裹挟草稿/残文，拒发
+        return False
+
+    v = _verify_paste()
+    if v is False:
+        time.sleep(0.9)
+        v = _verify_paste()
+    if v is False:
+        _clear_input()   # 焦点在输入框（刚点过），清场安全
+        ok_paste, err = _paste_clip()
+        if not ok_paste:
+            return False, err
+        v = _verify_paste()
+        if v is False:
+            time.sleep(0.9)
+            v = _verify_paste()
+    last_pasted[nc] = norm(text)   # 记录本次粘贴内容：失败残留下次可识别、可安全清场
+    if v is None:
+        return False, "粘贴后截窗失败，无法复核，拒绝盲发"
+    if v is False:
+        # 放弃。残文已记入 last_pasted，下次发送会自动识别并清场；绝不在未知焦点下乱删。
+        return False, "粘贴未落入输入框（重试后仍未确认，已放弃发送）"
+
     # 发送前先武装防回环（发送静默 20s + 文本回显 180s）——防接收循环竞态：
     # 接收循环可能在回车后的下一拍就把新气泡读到，若先读后武装就会自己推自己
     sent_echo[(chat, norm(text))] = time.time()
@@ -627,6 +734,39 @@ def send_image_via_ui(chat, src):
         return _send_image_via_ui(chat, src)
 
 
+def _arm_new_rows(chat, before_texts):
+    """图片发送后的全量回声武装：把「发送后新出现的文本」标为已读（发送前基线差分）。
+    图片气泡内嵌文字 OCR 不可预知且不在绿泡行带（图片像素不是绿色），绿带武装
+    （_arm_screen_seen）罩不住——按基线差分补齐。基线前的旧文本不武装（不会误杀
+    旧消息），代价是发送那几秒里同时进来的真人消息会被延迟到下轮（仍在屏上，不丢）。"""
+    try:
+        info = window_info()
+        if not info:
+            return
+        png = os.path.join(STATE_DIR, "wx_arm2.png")
+        if not capture_window(info.get("windowid", 0), png):
+            return
+        s = float(info.get("scale") or 2.0)
+        top_px, bot_px = int(88 * s), int((int(info["h"]) - 140) * s)
+        ckey = norm(chat)
+        dq = seen_bubbles.setdefault(ckey, deque(maxlen=40))
+        n = 0
+        for r in ocr_png(png):
+            y, x = int(r.get("y") or 0), int(r.get("x") or 0)
+            t = norm(r.get("text"))
+            if not t or not (top_px <= y < bot_px) or x < 624:
+                continue
+            if t in before_texts or t in dq:
+                continue
+            dq.append(t)
+            n += 1
+        if n:
+            save_state()
+            log("回声闸(基线差分)：已把 %d 条图片后新出现文本标为已读" % n)
+    except Exception as e:
+        log("⚠ 回声武装失败（不影响发送）：", repr(e))
+
+
 def _send_image_via_ui(chat, src):
     """发一张本地/本机 HTTP 图片到目标会话。安全闸与 send_via_ui 同源：
     目标必须开着（不在就点侧栏打开）、前台必须是微信、粘贴必须落进输入框。"""
@@ -668,6 +808,11 @@ def _send_image_via_ui(chat, src):
         return False, "发送前截窗失败"
     inp_grid = _region_probe(info2, png0, side + 30, h_pt - 130, w_pt - 40, h_pt - 40, 25)
     msg_grid = _region_probe(info2, png0, side + 30, 100, w_pt - 30, h_pt - 160, 30)
+    # 发送前基线：消息区现有文本集合（发送后新出现的都按「自家图片内容」武装）
+    s0 = float(info2.get("scale") or 2.0)
+    before_texts = {norm(r.get("text")) for r in ocr_png(png0)
+                    if norm(r.get("text")) and int(88 * s0) <= int(r.get("y") or 0) < int((h_pt - 140) * s0)
+                    and int(r.get("x") or 0) >= 624}
 
     rc, _o, oerr = run(["osascript", "-e",
                         'set the clipboard to (read (POSIX file "%s") as «class PNGf»)' % path],
@@ -676,6 +821,11 @@ def _send_image_via_ui(chat, src):
         return False, "图片写剪贴板失败：" + oerr.strip()[:80]
     muted_until[norm(chat)] = time.time() + 30   # 先武装防回环再回车；图片比文本多给 10s：
     sent_texts["[图片:%s]" % norm(path)] = time.time()   # 图片气泡内的文字没法预知（OCR 读的是图里内容），只能靠静默窗挡回声
+    # 点击输入框中心钉住键盘焦点（激活≠输入焦点，2026-12-01 23:30 文本路径实锤）
+    cx = float(info2["x"]) + (side + w_pt) / 2.0
+    cy = float(info2["y"]) + h_pt - 90
+    click_at(cx, cy)
+    time.sleep(0.35)
     run(["osascript", "-e", 'tell application "System Events" to keystroke "v" using command down'],
         timeout=15)
     time.sleep(1.0)
@@ -683,33 +833,38 @@ def _send_image_via_ui(chat, src):
     if not capture_window(info2.get("windowid", 0), png1):
         return False, "粘贴后截窗失败"
     if _probe_diff(inp_grid, _region_probe(info2, png1, side + 30, h_pt - 130, w_pt - 40, h_pt - 40, 25)) < 0.05:
-        # 粘贴没落进输入框（焦点被劫持）：清场，绝不发送（同文本路径，禁 Esc）
-        run(["osascript", "-e",
-             'tell application "System Events"\n'
-             'keystroke "a" using command down\n'
-             'delay 0.2\n'
-             'key code 51\n'
-             'end tell'], timeout=15)
-        return False, "粘贴未落入输入框（焦点被劫持），已放弃发送"
+        # 重试一次：重新点输入框再贴（第一次焦点可能没稳住）
+        time.sleep(0.5)
+        click_at(cx, cy)
+        time.sleep(0.35)
+        run(["osascript", "-e", 'tell application "System Events" to keystroke "v" using command down'],
+            timeout=15)
+        time.sleep(1.0)
+        if not capture_window(info2.get("windowid", 0), png1):
+            return False, "粘贴后截窗失败"
+        if _probe_diff(inp_grid, _region_probe(info2, png1, side + 30, h_pt - 130, w_pt - 40, h_pt - 40, 25)) < 0.05:
+            # 放弃。不盲清场（错误焦点下 Cmd+A+Delete 可能删用户草稿），不发送。
+            return False, "粘贴未落入输入框（重试一次仍失败，已放弃发送且未清场）"
     run(["osascript", "-e", 'tell application "System Events" to key code 36'], timeout=15)
     time.sleep(1.3)
     if prev_app and "微信" not in prev_app and "WeChat" not in prev_app:
         run(["open", "-a", prev_app], timeout=15)
     png2 = os.path.join(STATE_DIR, "wx_img2.png")
     if not capture_window(info2.get("windowid", 0), png2):
-        _arm_screen_seen(chat)
+        _arm_new_rows(chat, before_texts)
         return True, "已发送（无法截窗复核）"
     d_msg = _probe_diff(msg_grid, _region_probe(info2, png2, side + 30, 100, w_pt - 30, h_pt - 160, 30))
     d_inp = _probe_diff(inp_grid, _region_probe(info2, png2, side + 30, h_pt - 130, w_pt - 40, h_pt - 40, 25))
     if d_msg >= 0.03 or d_inp >= 0.03:
-        _arm_screen_seen(chat)
+        _arm_new_rows(chat, before_texts)
         return True, "已发送（像素复核：消息区变化 %.2f）" % d_msg
     time.sleep(1.5)   # 二次机会：等渲染稳定再核一轮
     png3 = os.path.join(STATE_DIR, "wx_img3.png")
     if capture_window(info2.get("windowid", 0), png3) and \
             _probe_diff(msg_grid, _region_probe(info2, png3, side + 30, 100, w_pt - 30, h_pt - 160, 30)) >= 0.03:
-        _arm_screen_seen(chat)
+        _arm_new_rows(chat, before_texts)
         return True, "已发送（像素复核二查命中）"
+    _arm_new_rows(chat, before_texts)   # 未确认也武装：图内容大概率已在屏上，宁可多挡
     return False, "发送未确认：消息区/输入区像素均未变化"
 
 
@@ -860,6 +1015,10 @@ def is_group_chat(chat, bubbles=None):
     OCR 拿不到 @chatroom 底层 id，这两条是可靠的替代信号。"""
     if re.search(r"[（(]\d+[)）]\s*$", str(chat or "")):
         return True
+    # 文件传输助手是自己的记事本聊天，永远是私聊——昵称行启发式会被残影/界面文字骗到
+    # （2026-12-02 实锤：图片残影行被当昵称行 → 误判群 → 回复被套「未点名」提示+吃频率闸）
+    if norm(chat) == norm("文件传输助手"):
+        return False
     if bubbles and any(s for _sd, _t, s in bubbles if s):
         return True
     nk = norm(chat)
@@ -926,7 +1085,7 @@ def at_me_in(text):
     return any(("@" + a) in text or ("＠" + a) in text for a in names)
 
 
-def deliver(title, text, sender, gate=True, is_group=None):
+def deliver(title, text, sender, gate=True, is_group=None, image_path=None):
     """按会话类型补齐群语义后推送（chatType / atMe / 群上下文 / 群频率 / 主人 / 屏蔽）。
     gate=False 用于停机漏收补推：补的是已经发生的事实，不被频率闸吞掉（屏蔽仍拦）。
     对齐 Windows 版：①屏蔽名单在消息级拦（is_blocked 同语义）；②群里主人说话算点名，
@@ -947,10 +1106,10 @@ def deliver(title, text, sender, gate=True, is_group=None):
         text = group_context(norm(title), int(CFG.get("群上下文条数") or 0)) + (
             "（这条点名了你，必须回。）" if at_me else
             "（这条没点名你：想回就回；不想回就只回两个字 [不回]，别发别的。）") + text
-    return push_message(title, text, sender, is_group, at_me)
+    return push_message(title, text, sender, is_group, at_me, image_path=image_path)
 
 
-def push_message(chat, text, sender="", is_group=False, at_me=False):
+def push_message(chat, text, sender="", is_group=False, at_me=False, image_path=None):
     if PUSH_OFF:
         log("（rotate-test 不推送）%s ｜ %s" % (chat, text[:30]))
         return False
@@ -967,8 +1126,9 @@ def push_message(chat, text, sender="", is_group=False, at_me=False):
         "sender": (sender or ("群里的人" if is_group else chat)),
         "senderId": "",
         "atMe": at_me if is_group else True,
-        "图片": [],
-        "图片类型": "",
+        # 入站图片走 Windows 版同契约：本地路径数组 + 类型，host 端看图链路零改动接住
+        "图片": [image_path] if image_path else [],
+        "图片类型": "图片" if image_path else "",
     })
     log("→ DSH：%s ｜ %s ｜ from %s%s" % (
         chat, text[:40].replace("\n", " "), sender or chat,
@@ -1090,6 +1250,67 @@ def visit_cycle(cands):
     return done
 
 
+def _maybe_inbound_image(title, info, png, is_group, rows):
+    """入站图片/表情包：气泡没有 OCR 文字（OCR 只认文字），但像素上是一大块非背景内容。
+    在「全部文字行以下」的区域跑一次网格取色（wx_pixel grid，单进程调用），
+    命中大块内容就用 sips 裁剪落盘，按 Windows 版契约推送：图片=[本地路径]、
+    正文占位「（发来一张图片）」→ host 看图链路（描述图片们）零改动接住。"""
+    try:
+        s = float(info.get("scale") or 2.0)
+        ckey = norm(title)
+        now_ms = int(time.time() * 1000)
+        w_px = int(info["w"] * s)
+        top_px = int(88 * s)
+        bot_limit = int((int(info["h"]) - 145) * s)
+        msg_rows = [r for r in rows
+                    if int(r.get("x") or 0) >= 624 and top_px <= int(r.get("y") or 0) < bot_limit]
+        text_bot = max([int(r["y"]) + int(r.get("h") or 0) for r in msg_rows], default=top_px)
+        y0 = min(text_bot + 6, bot_limit - 120)
+        if bot_limit - y0 < 120:
+            return
+        rc, out, _e = run([os.path.join(TOOL_DIR, "wx_pixel"), png, "grid",
+                           "624", str(y0), str(w_px - 20), str(bot_limit), "32"], timeout=30)
+        pts = []
+        if rc == 0:
+            # 背景色取右边距实测值（浅色图里的浅灰不再是「背景」，2026-12-02 实锤修正）
+            mr, mg, mb = probe_color(png, w_px - 16, y0 + 40, 10, 10) or (245, 245, 245)
+            for line in (out or "").splitlines():
+                try:
+                    xy, rgb = line.split(":")
+                    x, y = xy.split(",")
+                    rr, gg, bb = (int(v) for v in rgb.split(","))
+                    if abs(rr - mr) > 16 or abs(gg - mg) > 16 or abs(bb - mb) > 16:
+                        pts.append((int(x), int(y)))
+                except Exception:
+                    continue
+        if len(pts) < 18:
+            return
+        xs = [a for a, _ in pts]
+        ys = [b for _, b in pts]
+        bx0, bx1, by0, by1 = min(xs), max(xs), min(ys), max(ys)
+        if (bx1 - bx0) < 200 or (by1 - by0) < 90:
+            return
+        sig = "%d|%d|%d|%d|%d" % (bx0, by0, bx1 - bx0, by1 - by0, len(pts))
+        dq = img_sigs.setdefault(ckey, deque(maxlen=8))
+        if sig in dq or now_ms - img_last_push.get(ckey, 0) < 45000:
+            return   # 签名去重 + 45 秒冷却：AI 回复气泡一出现 bbox 就变，不冷却会连环误触发
+        dq.append(sig)
+        img_last_push[ckey] = now_ms
+        out_dir = os.path.expanduser("~/.dsh/wechat-inbound/images")
+        os.makedirs(out_dir, exist_ok=True)
+        img_out = os.path.join(out_dir, "inbound_%d.png" % int(time.time() * 1000))
+        rc2, _o2, err = run(["/usr/bin/sips", "-c", str(by1 - by0 + 24), str(bx1 - bx0 + 24),
+                             "--cropOffset", str(max(0, by0 - 12)), str(max(0, bx0 - 12)),
+                             png, "--out", img_out], timeout=30)
+        if rc2 != 0 or not os.path.isfile(img_out) or os.path.getsize(img_out) < 5000:
+            log("⚠ 图片气泡裁剪失败：", (err or "").strip()[:80])
+            return
+        log("↙ 发现图片/表情包气泡，已裁剪待识图：%s（%dx%dpx）" % (img_out, bx1 - bx0, by1 - by0))
+        deliver(title, "（发来一张图片）", "", gate=True, is_group=is_group, image_path=img_out)
+    except Exception as e:
+        log("⚠ 入站图片处理失败：", repr(e))
+
+
 def receive_once(debug=False):
     """跑一轮采集。返回本轮处理的会话数。"""
     global _miss_streak, _last_reopen
@@ -1202,6 +1423,10 @@ def receive_once(debug=False):
                 if norm(t) not in seen:
                     seen.append(norm(t))
 
+    # 入站图片/表情包：本轮没有新文字时检查「文字以下」是否有成块新内容（去重后推送）
+    if title and not PUSH_OFF and processed == 0 and now >= muted_until.get(ckey, 0):
+        _maybe_inbound_image(title, info, png, is_group, rows)
+
     # 侧栏差分：仅提示「未打开会话有新消息」，不推送（无法免搜索读取）
     if cur:
         first = not sidebar_snap
@@ -1224,13 +1449,14 @@ def receive_once(debug=False):
 
 
 def receive_loop(once=False, debug=False):
-    global sidebar_snap, seen_bubbles, sent_texts
+    global sidebar_snap, seen_bubbles, sent_texts, last_pasted
     st = load_state()
     sidebar_snap = st.get("sidebar") or {}
     seen_bubbles = {k: deque(v, maxlen=40) for k, v in (st.get("seen") or {}).items()}
     now = time.time()
     sent_texts = {k: float(v) for k, v in (st.get("sent_texts") or {}).items()
                   if now - float(v) < 180}
+    last_pasted.update({str(k): str(v) for k, v in (st.get("last_pasted") or {}).items()})
     if sidebar_snap:
         log("恢复状态：快照 %d 会话" % len(sidebar_snap))
         # 启动预热：恢复的快照视为「已访问」，避免重启后把全部绑定会话当变化点逐个点开
