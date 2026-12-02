@@ -90,6 +90,7 @@ PUSH_OFF = False     # rotate-test 自测模式：只点开采集、不推送
 last_sidebar = {}    # 最近一轮侧栏快照（多会话调度器读）
 img_sigs = {}        # 会话 -> 图片气泡签名 deque（入站图片去重）
 img_last_push = {}   # 会话 -> 上次入站图片推送时刻 ms（45 秒冷却，防 AI 回复引起 bbox 变化连环触发）
+_green_veto_log = {} # 会话 -> 上次「自家泡否决」日志时刻 ms（60s 限频，防每轮轮询刷屏）
 last_pasted = {}     # 会话 -> 上次尝试粘贴进输入框的文本（规整）。残文识别：
                      # 发送前输入框内容与它相符=自己上次的残文，可安全清场；
                      # 对不上可能是用户草稿，拒发且绝不清场（防误删）
@@ -902,6 +903,24 @@ def _send_image_via_ui(chat, src):
     return False, "发送未确认：消息区/输入区像素均未变化"
 
 
+_HARNESS_PREFIX_TAGS = ("[ACP]", "[PUA", "[bili]", "[system]", "[SYSTEM]",
+                        "[harness]", "[proxy]", "[mem")
+_HARNESS_PREFIX_SYMBOLS = "❌📦✅🔍📌🛡💡⚠\ufe0f•>#*-"
+
+
+def _is_harness_marker(line):
+    """harness/代理注入的系统标记行（ACP 压缩提醒、PUA 面板、mem 提示等）
+    不当中继到微信。2026-12-02 实锤：❌ [ACP] Compression FAILED…、
+    📦 [ACP] Compressed m…→… 被当回复原文整段发进聊天窗。"""
+    t = str(line or "").strip()
+    if not t:
+        return False
+    while t and t[0] in _HARNESS_PREFIX_SYMBOLS:
+        t = t[1:].lstrip()
+    return t.startswith(_HARNESS_PREFIX_TAGS) or \
+        t.startswith(("Compression FAILED", "Compressed m"))
+
+
 def outbox_loop(dry_send):
     log("出站轮询已启动（每 %.0f 秒）" % OUTBOX_POLL_SEC)
     while True:
@@ -914,6 +933,19 @@ def outbox_loop(dry_send):
                 chat = str(item.get("chat") or "").strip()
                 text = str(item.get("text") or "").strip()
                 images = [str(p).strip() for p in (item.get("images") or []) if str(p).strip()]
+                # 2026-12-02 实锤：harness 标记行被 host 当回复排进队列。桥侧最后一道闸：
+                # 整行剔除；剔完为空且无图则照常 ack 不发送（防 host 重试轰炸）
+                if text:
+                    _raw = text.split("\n")
+                    _kept = [ln for ln in _raw if not _is_harness_marker(ln)]
+                    if len(_kept) != len(_raw):
+                        log("🛡 拦截 %d/%d 行系统标记文本（不当回复发进微信）"
+                            % (len(_raw) - len(_kept), len(_raw)))
+                    text = "\n".join(_kept).strip()
+                    if not text and not images:
+                        http_json("/dsh-wechat-bridge/outbox/ack",
+                                  {"ok": True, "chat": chat, "说": "已拦截系统标记行，未发送"})
+                        continue
                 # 外网 markdown 图兜底摘取（对齐 win:1329-1338）：host 只摘本机图，
                 # 外网图留在正文会以整串链接文字发出（复用终审遗漏清单 #6）
                 if text:
@@ -1319,6 +1351,7 @@ def _maybe_inbound_image(title, info, png, is_group, rows):
         rc, out, _e = run([os.path.join(TOOL_DIR, "wx_pixel"), png, "grid",
                            "624", str(y0), str(w_px - 20), str(bot_limit), "32"], timeout=30)
         pts = []
+        green_pts = 0
         if rc == 0:
             # 背景色取右边距实测值（浅色图里的浅灰不再是「背景」，2026-12-02 实锤修正）
             mr, mg, mb = probe_color(png, w_px - 16, y0 + 40, 10, 10) or (245, 245, 245)
@@ -1329,13 +1362,27 @@ def _maybe_inbound_image(title, info, png, is_group, rows):
                     rr, gg, bb = (int(v) for v in rgb.split(","))
                     if abs(rr - mr) > 16 or abs(gg - mg) > 16 or abs(bb - mb) > 16:
                         pts.append((int(x), int(y)))
+                        if is_wechat_green((rr, gg, bb)):
+                            green_pts += 1
                 except Exception:
                     continue
+        # 2026-12-02 循环实锤修正：自家绿泡贴着输入框长出来，整块落进「文字行以下」
+        # 扫描带被裁走当来报（浅色 176,240,167 / 深色 106,206,146 都过 is_wechat_green，
+        # 色值标定没失效，是这条路径压根没查色）→ 识图把自家文本当「对方说…」→
+        # AI 回自己 → 连环循环。两道模式无关的确定性否决：
+        # ① 网格点过半是泡绿 = 自家气泡块（真图片不会以微信泡绿为主色）
+        if pts and green_pts >= max(12, len(pts) // 2):
+            if now_ms - _green_veto_log.get(ckey, 0) > 60000:
+                _green_veto_log[ckey] = now_ms
+                log("↷ 图片扫描带 %d 点里 %d 点是泡绿：自家气泡，不当来报" % (len(pts), green_pts))
+            return
         if len(pts) < 18:
             return
         xs = [a for a, _ in pts]
         ys = [b for _, b in pts]
         bx0, bx1, by0, by1 = min(xs), max(xs), min(ys), max(ys)
+        # （否决②右贴边曾试装后拆除：wx_now.png 实测侧栏内容 bx1=1392 恒过右距线，
+        #   会把一切真来报图片永久拦截——2026-12-02 蓝军实测否决）
         if (bx1 - bx0) < 200 or (by1 - by0) < 90:
             return
         sig = "%d|%d|%d|%d|%d" % (bx0, by0, bx1 - bx0, by1 - by0, len(pts))
@@ -1487,16 +1534,25 @@ def receive_once(debug=False):
             else:
                 log("采集会话：「%s」（已有 %d 条，不推历史）" % (title, len(incoming)))
         else:
+            # 2026-12-02 实锤修正（「停停停」被吞）：原逻辑先把 incoming 无条件标 seen
+            # 再投递，而发送后有 15s 静默窗——静默窗里到达的真人消息被标读却没 deliver，
+            # 直接丢失。现在静默窗内只拦不标，留给窗口过后的 fresh 自然收
+            #（对齐停机补收路径「绝不丢」的口径）；回显窗/武装层原样保留。
+            mute = now < muted_until.get(ckey, 0)
             fresh = [t for t in incoming
                      if norm(t) not in seen
-                     and now >= muted_until.get(ckey, 0)
+                     and not mute
                      and now - sent_texts.get(norm(t), 0) >= 180]
             for t in fresh[-3:]:
                 if deliver(title, t, sender_of.get(norm(t), ""), is_group=is_group):
                     processed += 1
             for t in incoming:
-                if norm(t) not in seen:
-                    seen.append(norm(t))
+                nt = norm(t)
+                if nt in seen:
+                    continue
+                if mute:
+                    continue  # 静默窗内到达的一律不标读：绝不允许「标了读却没送」
+                seen.append(nt)
 
     # 入站图片/表情包：本轮没有新文字时检查「文字以下」是否有成块新内容（去重后推送）
     if title and not PUSH_OFF and processed == 0 and now >= muted_until.get(ckey, 0):
