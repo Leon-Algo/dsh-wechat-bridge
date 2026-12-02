@@ -1398,7 +1398,34 @@ def receive_once(debug=False):
         # 按原样当钥匙会把 seen/静默/回显全部劈成两份 → 切换判定抖动 + 自己的回声被当新消息
         # （自检时 AI 回复被标题变体判定为「切会话→停机漏收」实锤推回 DSH）。统一用归一键。
         ckey = norm(title)
-        incoming = [t for side, t, s in bubbles if side == "in"]
+        incoming_all = [t for side, t, s in bubbles if side == "in"]
+        # 输入框残文回声闸：粘贴失败留下的草稿会让输入框向上生长，文字渗进消息区裁剪带，
+        # 被当成「对方发来的消息」推给 AI（2026-12-02 14:16:47 实锤：天气回复残文被推回，
+        # AI 还一本正经回了「你把我前半段弹回来了」）。已知残文模糊匹配的直接剔除。
+        _lp = last_pasted.get(ckey, "")
+        if _lp:
+            _echo = []
+            for _t in incoming_all:
+                _nt = norm(_t)
+                if not _nt:
+                    continue
+                if _nt in _lp or _lp in _nt:
+                    _echo.append(_t)
+                    continue
+                _hits = _wins = 0
+                _n = len(_nt)
+                if _n >= 8:
+                    _step = max(1, (_n - 8) // 8)
+                    for _i in range(0, _n - 8, _step):
+                        _wins += 1
+                        if _nt[_i:_i + 8] in _lp:
+                            _hits += 1
+                if _wins > 0 and _hits >= max(2, _wins // 2):
+                    _echo.append(_t)
+            if _echo:
+                log("⃷ 跳过 %d 条输入框残文回声（不当来报）" % len(_echo))
+                incoming_all = [t for t in incoming_all if t not in _echo]
+        incoming = incoming_all
         sender_of = {norm(t): s for side, t, s in bubbles if s}   # 正文→sender 映射
         seen = seen_bubbles.setdefault(ckey, deque(maxlen=40))
         is_group = is_group_chat(title, bubbles)
