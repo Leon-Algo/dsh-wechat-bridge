@@ -174,6 +174,11 @@ def refresh_config():
         "群回复间隔秒": max(0.0, float(c.get("群回复间隔秒") or 0)),
         "群每小时上限": max(0.0, float(c.get("群每小时上限") or 0)),
     }
+    # 主人别名热并：点名判定靠 ALIASES（启动时并入「主人」），配置改动后不重启也要生效
+    for _m in CFG["主人"]:
+        _nk = norm(_m)
+        if _nk and _nk not in {norm(a) for a in ALIASES}:
+            ALIASES.append(_m)
     return True
 
 
@@ -909,6 +914,20 @@ def outbox_loop(dry_send):
                 chat = str(item.get("chat") or "").strip()
                 text = str(item.get("text") or "").strip()
                 images = [str(p).strip() for p in (item.get("images") or []) if str(p).strip()]
+                # 外网 markdown 图兜底摘取（对齐 win:1329-1338）：host 只摘本机图，
+                # 外网图留在正文会以整串链接文字发出（复用终审遗漏清单 #6）
+                if text:
+                    extra = []
+                    def _grab(mo):
+                        extra.append(mo.group(2) if mo.group(2) else mo.group(1))
+                        return " "
+                    text = re.sub(r'!\[[^\]]*\]\((https?://[^)\s]+)\)|(https?://[^\s\)]+\.(?:png|jpe?g|gif|webp)(?:\?[^\s\)]*)?)',
+                                  _grab, text, flags=re.I)
+                    for u in extra:
+                        lp, _e = _fetch_image(u)
+                        if lp:
+                            images.append(lp)
+                    text = text.strip()
                 if not chat or (not text and not images):
                     continue
                 if dry_send:

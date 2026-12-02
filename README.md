@@ -179,7 +179,7 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 ## macOS 版（OCR 采集，不碰数据库）
 
-Mac 上微信 4.2 的库是 SQLCipher 加密且内存不落明文密钥，读库路线走不通；`bridge/wechat_bridge.py` 入口会按平台自动分发：Windows 走原版（`wechat_bridge_windows.py`，一行未改），macOS 走 `wechat_bridge_mac.py` —— **纯屏幕 OCR 采集**，红线更干净：不解密、不注入、不改微信本体，host.js 零改动。
+Mac 上微信 4.2 的库是 SQLCipher 加密且内存不落明文密钥，读库路线走不通；`bridge/wechat_bridge.py` 入口会按平台自动分发：Windows 走原版（`wechat_bridge_windows.py`，一行未改），macOS 走 `wechat_bridge_mac.py` —— **纯屏幕 OCR 采集**，红线更干净：不解密、不注入、不改微信本体，host.js 平台无关（仅 3 处 darwin 环境守卫：venv 布局/系统 python 兜底/装依赖短路）。
 
 - **架构（多会话时间切片）**：桥读「当前打开会话」的气泡；另外用**侧栏点击**切到别的会话看一眼再切回来（设置页「绑定」名单里的会话，靠侧栏预览差分触发，每 15 秒最多一轮、每轮最多 2 个）。桥**永不调用搜索**（Cmd+F 是剧毒，见坑清单）。
 - **群聊**：群判据不靠配置——标题带成员数「群名（N）」或消息区出现漂浮昵称行（`parse_bubbles` 按暗底/气泡底色分类提取昵称，作 `sender`）。点名（`@别名`、`＠别名`、`@所有人`；别名=`--aliases` + 设置页「主人」）必进；未点名的闲聊吃「群回复间隔秒 / 群每小时上限」频率闸；群里每条消息（不论点名）按天写日记 `<日记目录>/YYYY-MM-DD/<群名>.md`；进 DSH 时把最近几条群上下文拼在正文前（「群上下文条数」）。配置 30 秒热刷新，改完不用重启桥。
