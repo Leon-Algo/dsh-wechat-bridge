@@ -592,7 +592,23 @@ def _send_via_ui(chat, text):
         return False, "发送前截窗失败，无法确认输入框状态，拒绝盲发"
     if cur:
         lp = last_pasted.get(nc, "")
+        own = False
         if lp and (lp in cur or cur in lp):
+            own = True
+        elif lp:
+            # 模糊残文识别：OCR 有噪声时精确子串会失配（14:17 实锤 76 字残文被当草稿），
+            # 采样 cur 的 8 字窗口在 lp 里找，命中过半即认定是自己的残文
+            hits = 0
+            windows = 0
+            n = len(cur)
+            if n >= 8 and len(lp) >= 8:
+                step = max(1, (n - 8) // 8)
+                for i in range(0, n - 8, step):
+                    windows += 1
+                    if cur[i:i + 8] in lp:
+                        hits += 1
+            own = windows > 0 and hits >= max(2, windows // 2)
+        if own:
             _clear_input()   # 自己上次的残文，清场安全
             log("清掉上次发送残留的输入框残文（%d 字）" % len(cur))
         else:
@@ -607,19 +623,32 @@ def _send_via_ui(chat, text):
 
     def _verify_paste():
         """验证粘贴落进输入框且没裹挟别的内容。True / False / None(截窗失败)。
-        长度跟【全文】比：输入框里是完整文本（比 10 字前缀长是正常的），
-        超过全文+容差才算裹挟了草稿/残文（2026-12-02 00:52 R7 实锤：拿前缀比长度
-        会把每一次成功粘贴都误判成失败）。"""
+        三层锚点：①开头 10 字 ②结尾 12 字（长文本滚出视野只显尾行，01:37 实锤）
+        ③模糊锚点：OCR 会把 URL/括号/符号读错（2026-12-02 14:16 生产实锤：带链接的
+        天气回复首尾锚点全失灵），采样输入框的 8 字窗口去全文里找，命中 ≥2 处即认。
+        模糊命中后做裹挟检查：输入框长度不得超全文 1.35 倍+12（真草稿几乎不含
+        我们文本的连续片段，模糊命中数≈0，照旧拒发）。"""
         cur2 = _inp_text()
         if cur2 is None:
             return None
+        if not cur2:
+            return False
         full = norm(text)
-        # 首尾双锚点：输入框行数有限，长文本会滚出视野只显末尾（2026-12-02 01:37 实锤：
-        # 带链接的长回复只显尾行 → 拿开头 10 字比对必失败）。任一锚点命中即可。
+        want = norm(text)[:10]
         tail = full[-12:]
-        hit = (want and want in cur2) or (len(tail) >= 6 and tail in cur2)
-        if hit:
-            return len(cur2) <= max(len(full) + 8, 30)   # 超长=裹挟草稿/残文，拒发
+        if (want and want in cur2) or (len(tail) >= 6 and tail in cur2):
+            clean = True
+        else:
+            hits = 0
+            n = len(cur2)
+            if n >= 8:
+                step = max(1, (n - 8) // 8)
+                for i in range(0, n - 8, step):
+                    if cur2[i:i + 8] in full:
+                        hits += 1
+            clean = hits >= 2
+        if clean:
+            return len(cur2) <= max(int(len(full) * 1.35) + 12, 30)
         return False
 
     v = _verify_paste()
