@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wechat_bridge_dbdetect.py — 只读解密数据库检测层（P3a-M2）
+"""wechat_bridge_dbdetect.py — 只读解密数据库检测层（P3a-M2 → P3c-1 转正版）
 
-设计要点（Phase 2 实证输入）：
-  - 触发：双 mtime(.db/.db-wal) 变化 + 1.5s 防抖；force 兜底轮询由调用方控频
-  - 采集：cp -c(APFS clone) 三件套到 /tmp 副本，wal_replay 重演（0 帧无害），绝不碰原库
-  - 增量：水位线 local_id（每 Msg 表独立游标）；崩溃恢复=游标回退 50 行重放+去重
+要点：
+  - 触发：双 mtime(.db/.db-wal) 变化 + 1.5s 防抖；force 由调用方控频
+  - 采集：cp -c 三件套到 /tmp 副本 → wal_replay 重演（0 帧无害），绝不碰原库
+  - 基线：游标版本 v!=CURSOR_V 或表无游标 → 以 MAX(local_id) 为基线、不投递（不回放历史）
+  - 增量：local_id 水位线；所有见到的行都推进游标（含自发/非文本），投递才过滤
   - 方向：real_sender_id → Name2Id.rowid → username；==SELF_WXID 即自发（跳过）
-  - 正文：WCDB_CT_message_content==4 → zstd 解压；local_type==1 文本优先
-  - 看门狗：sqlite_master 哈希失配 → fallback=True（上层回退 OCR 并告警）
-  - 看门狗语义：本模块绝不向调用方抛异常，异常一律返回 None 由上层计数
+  - 显示名：contact.db(备注>昵称>别名)，1h 缓存；缺失用 md5 前 8 位兜底
+  - 非文本：类型占位提示（图/语音/视频/表情/链接），49 类尝试取 XML <title>
+  - 看门狗：sqlite_master 哈希失配 → {"fallback": True}
+  - 绝不向调用方抛异常：失败返回 None
 """
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-import sys
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import wal_replay_macos as wr  # noqa: E402
+import wcdb_key_tool_macos as _tmod  # noqa: E402
+_tmod._print = lambda *a, **k: None
 
 try:
     import zstandard
@@ -33,10 +39,13 @@ KEYS_FILE = "/Users/leon/.wxq/all_keys.json"
 CURSOR_FILE = "/Users/leon/.dsh/wx-mac-bridge/db_cursor.json"
 CLONE_DIR = "/tmp/wxbridge/dbclone"
 REL = "message/message_0.db"
-SELF_WXID = "wxid_w8syjtioi80q29"     # 19 位本体；容器目录名的 _109e 是实例后缀，勿用
-DEBOUNCE = 1.5
+CONTACT_REL = "contact/contact.db"
+SELF_WXID = "wxid_w8syjtioi80q29"
+CURSOR_V = 2
 CRASH_REWIND = 50
-_TEXT_TYPES = {1}
+_PLACEHOLDER = {3: "（发来一张图片）", 34: "（发来一段语音）", 43: "（发来一个视频）",
+                47: "（发来一个表情）"}
+_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
 
 
 def _log(*a):
@@ -46,26 +55,36 @@ def _log(*a):
         pass
 
 
-def _load_keys():
-    with open(KEYS_FILE, encoding="utf-8") as f:
-        keys = json.load(f)
-    return keys[REL]["enc_key"], keys.get("_db_dir")
+def _clone(src_db, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    for suf in ("", "-wal", "-shm"):
+        s, d = src_db + suf, dst + suf
+        if os.path.exists(s):
+            if d.endswith("-shm") or d.endswith("-wal"):
+                pass
+            try:
+                r = subprocess.run(["cp", "-c", s, d], capture_output=True, timeout=10)
+                if r.returncode != 0:
+                    shutil.copyfile(s, d)
+            except Exception:
+                try:
+                    shutil.copyfile(s, d)
+                except Exception:
+                    pass
+        elif os.path.exists(d):
+            try:
+                os.remove(d)  # 源无 wal 时不留旧 wal，避免重演到过期帧
+            except Exception:
+                pass
 
 
-def _load_cursor():
-    try:
-        with open(CURSOR_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def _save_cursor(cur):
-    tmp = CURSOR_FILE + ".tmp"
-    os.makedirs(os.path.dirname(CURSOR_FILE), exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cur, f, ensure_ascii=False)
-    os.replace(tmp, CURSOR_FILE)
+def _decrypt_rel(db_dir, rel, enc_key_hex, tag):
+    src = os.path.join(db_dir, rel)
+    clone = os.path.join(CLONE_DIR, tag + ".db")
+    plain = os.path.join(CLONE_DIR, tag + ".plain.db")
+    _clone(src, clone)
+    wr.replay(clone, bytes.fromhex(enc_key_hex), plain)
+    return plain
 
 
 def _schema_md5(path):
@@ -87,32 +106,8 @@ def _mtime_pair(db):
         return None
 
 
-def _clone_trio(src_db):
-    """APFS clone 三件套 db+wal+shm 到固定 /tmp 目录（只读源）。"""
-    os.makedirs(CLONE_DIR, exist_ok=True)
-    dst = os.path.join(CLONE_DIR, os.path.basename(src_db))
-    for suf in ("", "-wal", "-shm"):
-        s, d = src_db + suf, dst + suf
-        if os.path.exists(s):
-            shutil.copyfile(s, d) if not _try_clone(s, d) else None
-    return dst
-
-
-def _try_clone(s, d):
-    try:
-        import subprocess
-        r = subprocess.run(["cp", "-c", s, d], capture_output=True, timeout=10)
-        return r.returncode == 0
-    except Exception:
-        try:
-            shutil.copyfile(s, d)
-            return True
-        except Exception:
-            return False
-
-
 def _decompress(content, flag):
-    if flag and flag > 0 and content:
+    if flag and content:
         if isinstance(content, str):
             content = content.encode("utf-8", "ignore")
         if zstandard:
@@ -126,92 +121,126 @@ def _decompress(content, flag):
     return content or ""
 
 
-_state = {"mtime": None, "last_force": 0.0, "self_rowid": None}
+def _text_for(ltype, content, ctflag):
+    if ltype == 1:
+        return _decompress(content, ctflag)
+    if ltype == 49:
+        xml = _decompress(content, ctflag) or ""
+        m = _TITLE_RE.search(xml)
+        return "（链接/文件）" + (m.group(1).strip()[:60] if m else "")
+    return _PLACEHOLDER.get(ltype, "")
+
+
+_names_cache = {"ts": 0.0, "map": {}}
+
+
+def _display_names(db_dir, keys, log):
+    """username → 显示名（备注>昵称>别名），1h 缓存。"""
+    now = time.time()
+    if now - _names_cache["ts"] < 3600 and _names_cache["map"]:
+        return _names_cache["map"]
+    try:
+        ent = keys.get(CONTACT_REL)
+        if not ent:
+            return _names_cache["map"]
+        plain = _decrypt_rel(db_dir, CONTACT_REL, ent["enc_key"], "contact")
+        c = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
+        m = {}
+        for un, remark, nick, alias in c.execute(
+                "SELECT username, remark, nick_name, alias FROM contact"):
+            m[str(un)] = (str(remark) if remark else "") or (str(nick) if nick else "") or (str(alias) if alias else "")
+        c.close()
+        _names_cache["map"], _names_cache["ts"] = m, now
+        log("显示名表刷新：%d 条" % len(m))
+    except Exception as e:
+        log("显示名解析失败:", repr(e))
+    return _names_cache["map"]
+
+
+_state = {"mtime": None, "last_force": 0.0, "self_rowid": None, "schema": None}
 
 
 def db_poll(log=None, force=False):
-    """一轮检测。返回: list[dict] 新消息 | [] 无新 | None 本轮失败 | {"fallback": True} 看门狗触发。"""
+    """一轮检测。返回 list[dict] 新消息 | [] | None 失败 | {"fallback": True}。"""
     log = log or _log
-    global _state
     try:
-        enc_key_hex, db_dir = _load_keys()
+        with open(KEYS_FILE, encoding="utf-8") as f:
+            keys = json.load(f)
+        db_dir = keys.get("_db_dir")
+        enc_key_hex = keys[REL]["enc_key"]
+        src = os.path.join(db_dir, REL)
     except Exception as e:
-        log("密钥读取失败:", e)
+        log("密钥读取失败:", repr(e))
         return None
-    src = os.path.join(db_dir, REL)
     mt = _mtime_pair(src)
     if mt is None:
         return None
     now = time.time()
     if not force and _state["mtime"] == mt and now - _state["last_force"] < 30.0:
         return []
-    if not force and _state["mtime"] == mt:
-        return []
-    if _state["mtime"] == mt and now - _state["last_force"] < 30.0:
-        return []
-    _state["last_force"] = now
-    _state["mtime"] = mt
+    _state["mtime"], _state["last_force"] = mt, now
     try:
-        enc_key = bytes.fromhex(enc_key_hex)
-        clone = _clone_trio(src)
-        plain = os.path.join(CLONE_DIR, "plain_" + os.path.basename(src))
-        info = wr.replay(clone, enc_key, plain)
+        plain = _decrypt_rel(db_dir, REL, enc_key_hex, "message_0")
         cur = _load_cursor()
         smd5 = _schema_md5(plain)
-        prev_md5 = cur.get("schema_md5")
-        if prev_md5 and smd5 and prev_md5 != smd5:
-            log("⚠️ sqlite_master 哈希失配:", prev_md5, "->", smd5, "→ 建议回退 OCR")
+        if cur.get("schema_md5") and smd5 and cur["schema_md5"] != smd5:
+            log("⚠️ sqlite_master 哈希失配 → 回退 OCR")
             cur["fallback"] = True
             _save_cursor(cur)
-            return {"fallback": True, "schema_md5": smd5}
+            return {"fallback": True}
         if smd5:
             cur["schema_md5"] = smd5
-
+        baseline = cur.get("v") != CURSOR_V
+        names = _display_names(db_dir, keys, log)
         conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
         try:
-            # self rowid（缓存）
             if _state["self_rowid"] is None:
                 for rid, un in conn.execute("SELECT rowid, user_name FROM Name2Id"):
                     if str(un) == SELF_WXID:
                         _state["self_rowid"] = rid
                         break
             sr = _state["self_rowid"]
-            # 每表游标增量
-            out = []
-            tables = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")}
+            n2i = {rid: str(un) for rid, un in conn.execute("SELECT rowid, user_name FROM Name2Id")}
+            tables = sorted(r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"))
             cur_t = cur.setdefault("tables", {})
-            for tbl in sorted(tables):
-                st = cur_t.setdefault(tbl, {"last_local_id": 0})
+            out = []
+            for tbl in tables:
+                mx = conn.execute(f"SELECT MAX(local_id) FROM {tbl}").fetchone()[0] or 0
+                st = cur_t.setdefault(tbl, {})
+                if baseline or "last_local_id" not in st:
+                    st["last_local_id"] = mx
+                    continue
                 last = st["last_local_id"]
                 if cur.get("crash_rewind"):
                     last = max(0, last - CRASH_REWIND)
                     cur["crash_rewind"] = False
-                seen = set()
                 rows = conn.execute(
                     f"SELECT local_id, create_time, sort_seq, local_type, real_sender_id, "
                     f"message_content, WCDB_CT_message_content FROM {tbl} "
                     f"WHERE local_id > ? ORDER BY local_id", (last,)).fetchall()
                 for lid, cts, ss, ltype, rsid, content, ctflag in rows:
-                    if (tbl, lid) in seen:
-                        continue
-                    seen.add((tbl, lid))
-                    if ltype not in _TEXT_TYPES:
-                        continue
+                    st["last_local_id"] = max(st.get("last_local_id", 0), lid)
                     if sr is not None and rsid == sr:
-                        continue  # 自发
-                    text = _decompress(content, ctflag)
-                    out.append({"table": tbl, "chat": tbl[4:], "local_id": lid,
-                                "create_time": cts, "sort_seq": ss, "type": ltype,
-                                "sender_rowid": rsid, "text": text, "len": len(text or "")})
-                    st["last_local_id"] = max(st["last_local_id"], lid)
-            cur.setdefault("tables", {}).update(cur_t)
+                        continue
+                    text = _text_for(ltype, content, ctflag)
+                    if not text:
+                        continue
+                    username = n2i.get(rsid, "")
+                    sender_un = n2i.get(rsid, "")
+                    chat_user = _chat_username(tbl)
+                    title = names.get(chat_user) or names.get(chat_user.split("@")[0] if chat_user else "") or tbl[4:12]
+                    is_group = chat_user.endswith("@chatroom")
+                    sender = (names.get(sender_un) or sender_un or "群里的人") if is_group else title
+                    out.append({"table": tbl, "chat": tbl[4:], "title": title,
+                                "is_group": is_group, "local_id": lid, "create_time": cts,
+                                "sort_seq": ss, "type": ltype, "sender": sender,
+                                "text": text, "len": len(text)})
+            cur["v"] = CURSOR_V
             cur["last_poll"] = now
             _save_cursor(cur)
-            try:
-                conn.close()
-            except Exception:
-                pass
+            if baseline:
+                log("基线已建立（不回放历史）")
             return out
         finally:
             try:
@@ -223,26 +252,47 @@ def db_poll(log=None, force=False):
         return None
 
 
-def selftest(enc_db, key_hex, table, cursor_local_id):
-    """合成增量自检：对给定加密库+帧，用游标 cursor_local_id 跑增量，返回新消息列表。"""
-    global _state
-    _state = {"mtime": None, "last_force": 0.0, "self_rowid": None}
-    os.makedirs(CLONE_DIR, exist_ok=True)
-    plain = os.path.join(CLONE_DIR, "selftest_plain.db")
-    info = wr.replay(enc_db, bytes.fromhex(key_hex), plain)
-    conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
-    rows = conn.execute(
-        f"SELECT local_id, create_time, sort_seq, local_type, real_sender_id, "
-        f"message_content, WCDB_CT_message_content FROM {table} "
-        f"WHERE local_id > ? ORDER BY local_id", (cursor_local_id,)).fetchall()
-    conn.close()
-    out = []
-    for lid, cts, ss, ltype, rsid, content, ctflag in rows:
-        if ltype not in _TEXT_TYPES:
-            continue
-        out.append({"local_id": lid, "type": ltype, "sender_rowid": rsid,
-                    "text": _decompress(content, ctflag), "len": len(_decompress(content, ctflag))})
-    return {"replay": info, "new": out}
+def _chat_username(tbl):
+    """Msg_<md5(username)> → 需反查 username；由 SessionTable 缓存反查（启动时建）。"""
+    return _CHAT_MAP.get(tbl[4:], "")
+
+
+_CHAT_MAP = {}
+
+
+def load_chat_map(log=None):
+    """SessionTable: username 列表 → md5 → username（供表名反查）。"""
+    log = log or _log
+    try:
+        with open(KEYS_FILE, encoding="utf-8") as f:
+            keys = json.load(f)
+        ent = keys.get("session/session.db")
+        if not ent:
+            return
+        plain = _decrypt_rel(keys["_db_dir"], "session/session.db", ent["enc_key"], "session")
+        c = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
+        for (un,) in c.execute("SELECT username FROM SessionTable"):
+            _CHAT_MAP[hashlib.md5(str(un).encode()).hexdigest()] = str(un)
+        c.close()
+        log("会话→表名映射：%d 条" % len(_CHAT_MAP))
+    except Exception as e:
+        log("会话映射失败:", repr(e))
+
+
+def _load_cursor():
+    try:
+        with open(CURSOR_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_cursor(cur):
+    tmp = CURSOR_FILE + ".tmp"
+    os.makedirs(os.path.dirname(CURSOR_FILE), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cur, f, ensure_ascii=False)
+    os.replace(tmp, CURSOR_FILE)
 
 
 if __name__ == "__main__":
@@ -250,10 +300,22 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", nargs=3, metavar=("ENC_DB", "KEY_HEX", "TABLE"))
     ap.add_argument("--cursor", type=int, default=0)
+    ap.add_argument("--live", action="store_true", help="对真库跑一轮（只读）")
     a = ap.parse_args()
     if a.selftest:
-        r = selftest(a.selftest[0], a.selftest[1], a.selftest[2], a.cursor)
-        print("replay:", r["replay"])
-        for m in r["new"]:
-            print("  new:", m["local_id"], m["type"], "len", m["len"], repr(m["text"][:20]))
-        print("SELFTEST new =", len(r["new"]))
+        os.makedirs(CLONE_DIR, exist_ok=True)
+        plain = os.path.join(CLONE_DIR, "selftest_plain.db")
+        info = wr.replay(a.selftest[0], bytes.fromhex(a.selftest[1]), plain)
+        c = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
+        rows = c.execute(f"SELECT local_id, local_type, real_sender_id, message_content FROM {a.selftest[2]} "
+                         f"WHERE local_id > ? ORDER BY local_id", (a.cursor,)).fetchall()
+        c.close()
+        for lid, lt, rs, ct in rows:
+            print("  new:", lid, lt, "len", len(str(ct)), repr(str(ct)[:20]))
+        print("SELFTEST new =", len(rows), "| replay", info.get("overlay"), "页覆盖")
+    if a.live:
+        load_chat_map()
+        res = db_poll(log=_log, force=True)
+        print("live:", res if not isinstance(res, list) else "%d 条新消息" % len(res))
+        for m in (res if isinstance(res, list) else [])[:5]:
+            print("  ", m["title"][:12], m["type"], m["len"], m["sender"][:12])

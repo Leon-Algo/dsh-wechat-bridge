@@ -1586,19 +1586,65 @@ def receive_once(debug=False):
     return processed
 
 
-def _db_shadow_on():
-    """DB影子开关：读桥配置文件 DB影子 键，30s 缓存。默认关。"""
-    v = getattr(_db_shadow_on, "_cache", None)
+def _detect_mode():
+    """检测模式：db(默认，读库为主) | ocr | shadow，读配置「检测模式」，30s 缓存。"""
+    v = getattr(_detect_mode, "_cache", None)
     now = time.time()
     if v is None or now - v[1] >= 30:
         try:
             with open("/Users/leon/.dsh/wechat-bridge-config.json", encoding="utf-8") as f:
-                on = bool(json.load(f).get("DB影子"))
+                m = str(json.load(f).get("检测模式") or "db").strip().lower()
         except Exception:
-            on = False
-        _db_shadow_on._cache = (on, now)
-        return on
+            m = "db"
+        _detect_mode._cache = (m if m in ("db", "ocr", "shadow") else "db", now)
+        return _detect_mode._cache[0]
     return v[0]
+
+
+_DB = {"fallback": False, "fail": 0, "probe_ts": 0.0}
+
+
+def _db_deliver(rows):
+    """同会话合并投递（push 有 5s 同会话节流，逐条推会丢第二条）。返回投递会话数。"""
+    by = {}
+    for m in rows:
+        by.setdefault(m["title"], []).append(m)
+    n = 0
+    for title, ms in by.items():
+        text = "\n".join(m["text"] for m in ms if m.get("text"))
+        ok = deliver(title, text, ms[-1].get("sender") or "", gate=True,
+                     is_group=ms[-1].get("is_group"))
+        log("【DB】%s ｜ %d 条(lid %s…%s) → %s" % (
+            title[:12], len(ms), ms[0]["local_id"], ms[-1]["local_id"],
+            "已推送" if ok else "未推送(闸门)"))
+        n += 1 if ok else 0
+    return n
+
+
+def _db_inbound():
+    """db 模式入站：读库增量→deliver；连续失败/看门狗→自动回退 OCR，恢复后自动切回。"""
+    if _DB["fallback"]:
+        if time.time() - _DB["probe_ts"] >= 60:
+            _DB["probe_ts"] = time.time()
+            rows = _dbd.db_poll(log=log, force=True)
+            if isinstance(rows, list):
+                _DB["fallback"], _DB["fail"] = False, 0
+                log("【DB】已恢复 → 切回读库模式")
+                return _db_deliver(rows)
+        return receive_once()
+    rows = _dbd.db_poll(log=log)
+    if rows is None:
+        _DB["fail"] += 1
+        if _DB["fail"] >= 3:
+            _DB["fallback"] = True
+            log("【DB】连续 %d 轮失败 → 自动回退 OCR 模式（恢复后自动切回）" % _DB["fail"])
+        return 0
+    if isinstance(rows, dict) and rows.get("fallback"):
+        _DB["fallback"] = True
+        log("【DB】sqlite_master 失配 → 自动回退 OCR 模式")
+        return 0
+    _DB["fail"] = 0
+    return _db_deliver(rows)
 
 
 def receive_loop(once=False, debug=False):
@@ -1615,21 +1661,31 @@ def receive_loop(once=False, debug=False):
         # 启动预热：恢复的快照视为「已访问」，避免重启后把全部绑定会话当变化点逐个点开
         visit_snap.update({norm(k): v for k, v in sidebar_snap.items()})
     empty_streak = 0
+    if _dbd is not None:
+        try:
+            _dbd.load_chat_map(log=log)
+        except Exception as e:
+            log("会话映射加载失败：", repr(e))
+    log("检测模式：%s" % _detect_mode())
     while True:
         try:
-            if _dbd is not None and _db_shadow_on():
-                try:
-                    rows = _dbd.db_poll(log=log)
-                    if isinstance(rows, dict) and rows.get("fallback"):
-                        log("【DB看门狗】sqlite_master 失配 → 建议回退 OCR（shadow 仅告警）")
-                    elif rows:
-                        for m in rows:
-                            log("【DB影子】chat=%s lid=%s type=%s len=%s ts=%s"
-                                % (str(m.get("chat"))[:10], m.get("local_id"), m.get("type"),
-                                   m.get("len"), m.get("create_time")))
-                except Exception as e:
-                    log("【DB影子】异常:", repr(e))
-            n = receive_once(debug=debug)
+            mode = _detect_mode()
+            if mode == "db" and _dbd is not None:
+                n = _db_inbound()
+            else:
+                if mode == "shadow" and _dbd is not None:
+                    try:
+                        rows = _dbd.db_poll(log=log)
+                        if isinstance(rows, dict) and rows.get("fallback"):
+                            log("【DB看门狗】sqlite_master 失配（shadow 仅告警）")
+                        elif rows:
+                            for m in rows:
+                                log("【DB影子】%s lid=%s type=%s len=%s"
+                                    % (m.get("title", "")[:12], m.get("local_id"),
+                                       m.get("type"), m.get("len")))
+                    except Exception as e:
+                        log("【DB影子】异常：", repr(e))
+                n = receive_once(debug=debug)
             if n == 0:
                 empty_streak += 1
             else:
@@ -1641,7 +1697,7 @@ def receive_loop(once=False, debug=False):
                     receive_loop._cfg = time.time()
                     refresh_config()   # 群名单/频率/日记开关改了 30 秒内生效，不用重启桥
                 lv = getattr(receive_loop, "_lv", 0.0)
-                if time.time() - lv >= VISIT_MIN_GAP:
+                if mode != "db" and time.time() - lv >= VISIT_MIN_GAP:   # db 模式不巡访会话（不再标已读）
                     receive_loop._lv = time.time()
                     cands = pick_visit_candidates()
                     if cands:
