@@ -237,3 +237,14 @@ $env:DSH_HOME="$PWD\.testhome"; node _selftest_client.mjs  # 假 React 把设置
 ## License
 
 MIT
+
+
+## 检测模式（mac 分支 · 配置项「检测模式」）
+
+| 模式 | 行为 | 适用 |
+| --- | --- | --- |
+| `db`（默认） | 只读解密微信数据库感知新消息：不截图、不依赖窗口可见性、不标记已读；按消息类型投递（文本全文，图片/表情/语音/视频/链接投类型占位） | 生产推荐：单轮毫秒级，窗口切走/遮挡照常工作 |
+| `ocr` | 每 3 秒截屏 + OCR 识别打开的会话（旧方案） | 自动兜底：读库连续失败或库结构变化时自动切回，恢复后自动切回 db |
+| `shadow` | OCR 照常工作，读库只记日志对账（【DB影子】行） | 灰度观察/问题排查 |
+
+前置：macOS 微信 4.x；宿主 App 需「完全磁盘访问」；密钥资产 `~/.wxq/all_keys.json`（LLDB 登录瞬间捕获 passphrase → PBKDF2 派生，工具链见仓库 capture_copy.sh / key_derive_driver.py / wcdb_key_tool_macos.py / wal_replay_macos.py）。红线：只读不写原库，解密仅在 /tmp 副本（APFS clone 三件套 db+wal+shm）。
