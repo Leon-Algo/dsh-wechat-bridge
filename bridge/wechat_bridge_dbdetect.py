@@ -217,14 +217,36 @@ def db_poll(log=None, force=False):
                     cur["crash_rewind"] = False
                 rows = conn.execute(
                     f"SELECT local_id, create_time, sort_seq, local_type, real_sender_id, "
-                    f"message_content, WCDB_CT_message_content FROM {tbl} "
+                    f"message_content, WCDB_CT_message_content, packed_info_data FROM {tbl} "
                     f"WHERE local_id > ? ORDER BY local_id", (last,)).fetchall()
-                for lid, cts, ss, ltype, rsid, content, ctflag in rows:
+                for lid, cts, ss, ltype, rsid, content, ctflag, pk in rows:
                     st["last_local_id"] = max(st.get("last_local_id", 0), lid)
                     if sr is not None and rsid == sr:
                         continue
+                    image_path = None
+                    if ltype == 3:
+                        try:
+                            import wechat_bridge_imgdec as imdec
+                            fmd5 = imdec.packed_md5(pk or b"")
+                            chat_md5 = tbl[4:]
+                            att_root = os.path.join(os.path.dirname(db_dir), "msg", "attach")
+                            dat = imdec.find_dat(att_root, chat_md5, fmd5) if fmd5 else None
+                            if dat:
+                                wxid_self = _CHAT_MAP.get(chat_md5, "") or SELF_WXID
+                                wxid_use = wxid_self if wxid_self else SELF_WXID
+                                r = imdec.decode_dat(dat, SELF_WXID)
+                                if r:
+                                    ext, data = r
+                                    os.makedirs("/tmp/wxbridge/img", exist_ok=True)
+                                    image_path = f"/tmp/wxbridge/img/{chat_md5[:10]}_{lid}.{ext}"
+                                    with open(image_path, "wb") as f:
+                                        f.write(data)
+                        except Exception as e2:
+                            log("图片解码失败 lid=%s:" % lid, repr(e2))
                     text = _text_for(ltype, content, ctflag)
                     if not text:
+                        text = "（发来一张图片）" if image_path else ""
+                    if not text and not image_path:
                         continue
                     username = n2i.get(rsid, "")
                     sender_un = n2i.get(rsid, "")
@@ -235,7 +257,7 @@ def db_poll(log=None, force=False):
                     out.append({"table": tbl, "chat": tbl[4:], "title": title,
                                 "is_group": is_group, "local_id": lid, "create_time": cts,
                                 "sort_seq": ss, "type": ltype, "sender": sender,
-                                "text": text, "len": len(text)})
+                                "text": text, "len": len(text), "image_path": image_path})
             cur["v"] = CURSOR_V
             cur["last_poll"] = now
             _save_cursor(cur)

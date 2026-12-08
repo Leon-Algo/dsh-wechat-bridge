@@ -1619,8 +1619,9 @@ def _db_deliver(rows):
     n = 0
     for title, ms in by.items():
         text = "\n".join(m["text"] for m in ms if m.get("text"))
+        img = next((m.get("image_path") for m in ms if m.get("image_path")), None)
         ok = deliver(title, text, ms[-1].get("sender") or "", gate=True,
-                     is_group=ms[-1].get("is_group"))
+                     is_group=ms[-1].get("is_group"), image_path=img)
         log("【DB】%s ｜ %d 条(lid %s…%s) → %s" % (
             title[:12], len(ms), ms[0]["local_id"], ms[-1]["local_id"],
             "已推送" if ok else "未推送(闸门)"))
