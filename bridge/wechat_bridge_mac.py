@@ -159,6 +159,13 @@ def http_json(path, payload=None, method=None):
         return {"ok": False, "说": str(e)}
 
 
+# P3a 影子检测层：只读解密库感知（模块缺失/异常时自动静默，不影响 OCR 主路）
+try:
+    import wechat_bridge_dbdetect as _dbd
+except Exception:
+    _dbd = None
+
+
 def refresh_config():
     global CFG
     r = http_json("/dsh-wechat-bridge/state")
@@ -1579,6 +1586,21 @@ def receive_once(debug=False):
     return processed
 
 
+def _db_shadow_on():
+    """DB影子开关：读桥配置文件 DB影子 键，30s 缓存。默认关。"""
+    v = getattr(_db_shadow_on, "_cache", None)
+    now = time.time()
+    if v is None or now - v[1] >= 30:
+        try:
+            with open("/Users/leon/.dsh/wechat-bridge-config.json", encoding="utf-8") as f:
+                on = bool(json.load(f).get("DB影子"))
+        except Exception:
+            on = False
+        _db_shadow_on._cache = (on, now)
+        return on
+    return v[0]
+
+
 def receive_loop(once=False, debug=False):
     global sidebar_snap, seen_bubbles, sent_texts, last_pasted
     st = load_state()
@@ -1595,6 +1617,18 @@ def receive_loop(once=False, debug=False):
     empty_streak = 0
     while True:
         try:
+            if _dbd is not None and _db_shadow_on():
+                try:
+                    rows = _dbd.db_poll(log=log)
+                    if isinstance(rows, dict) and rows.get("fallback"):
+                        log("【DB看门狗】sqlite_master 失配 → 建议回退 OCR（shadow 仅告警）")
+                    elif rows:
+                        for m in rows:
+                            log("【DB影子】chat=%s lid=%s type=%s len=%s ts=%s"
+                                % (str(m.get("chat"))[:10], m.get("local_id"), m.get("type"),
+                                   m.get("len"), m.get("create_time")))
+                except Exception as e:
+                    log("【DB影子】异常:", repr(e))
             n = receive_once(debug=debug)
             if n == 0:
                 empty_streak += 1
