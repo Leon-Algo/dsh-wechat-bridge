@@ -973,14 +973,21 @@ def outbox_loop(dry_send):
                     res = {"ok": True, "说": "[dry] " + (text[:40] or "+%d图" % len(images))}
                     log("[dry-send] → %s：%s" % (chat, res["说"]))
                 else:
-                    ok, 说 = send_via_ui(chat, text) if text else (True, "")
-                    for p in images:
-                        if not ok:
+                    ok, 说 = False, ""
+                    for attempt in range(1, 4):   # 发送失败自动重试：25s/50s 退避（UI 瞬时抖动 ≠ 真失败，防丢回复）
+                        ok, 说 = send_via_ui(chat, text) if text else (True, "")
+                        for p in images:
+                            if not ok:
+                                break
+                            ok_i, 说_i = send_image_via_ui(chat, p)
+                            ok, 说 = ok_i, ((说 + "｜" if 说 else "") + 说_i)
+                        if ok and images:
+                            说 = (说 + "｜" if 说 else "") + "+%d图" % len(images)
+                        if ok:
                             break
-                        ok_i, 说_i = send_image_via_ui(chat, p)
-                        ok, 说 = ok_i, ((说 + "｜" if 说 else "") + 说_i)
-                    if ok and images:
-                        说 = (说 + "｜" if 说 else "") + "+%d图" % len(images)
+                        if attempt < 3:
+                            log("↻ 发送未确认（第 %d 次）：%s → %ds 后自动重试" % (attempt, str(说)[:36], 25 * attempt))
+                            time.sleep(25 * attempt)
                     res = {"ok": ok, "说": 说}
                     log("%s → %s：%s%s" % ("✓" if ok else "✗", chat, text[:40],
                                            (" +%d图" % len(images)) if images else ""))
