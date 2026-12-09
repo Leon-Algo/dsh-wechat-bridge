@@ -243,6 +243,30 @@ def db_poll(log=None, force=False):
                                         f.write(data)
                         except Exception as e2:
                             log("图片解码失败 lid=%s:" % lid, repr(e2))
+                    elif ltype == 47:
+                        try:
+                            xml = _decompress(content, ctflag) or ""
+                            mu = re.search(r'md5="([0-9a-f]{32})"', xml)
+                            cu = re.search(r'cdnurl\s*=\s*"([^"]+)"', xml)
+                            if cu:
+                                url = cu.group(1).replace("&amp;", "&")
+                                md5s = mu.group(1) if mu else hashlib.md5(url.encode()).hexdigest()
+                                os.makedirs("/tmp/wxbridge/img", exist_ok=True)
+                                dst = "/tmp/wxbridge/img/" + md5s[:12] + ".bin"
+                                r2 = subprocess.run(["curl", "-s", "-m", "20", "-o", dst, url],
+                                                    capture_output=True, timeout=25)
+                                if r2.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 100:
+                                    head = open(dst, "rb").read(12)
+                                    ext = ("png" if head[:4] == b"\x89PNG" else
+                                           "jpg" if head[:2] == b"\xff\xd8" else
+                                           "gif" if head[:3] == b"GIF" else
+                                           "webp" if head[:4] == b"RIFF" else "bin")
+                                    final = "/tmp/wxbridge/img/" + md5s[:12] + "." + ext
+                                    os.replace(dst, final)
+                                    if ext != "bin":
+                                        image_path = final
+                        except Exception as e3:
+                            log("表情下载失败 lid=%s:" % lid, repr(e3))
                     text = _text_for(ltype, content, ctflag)
                     if not text:
                         text = "（发来一张图片）" if image_path else ""
