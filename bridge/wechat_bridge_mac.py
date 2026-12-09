@@ -974,7 +974,8 @@ def outbox_loop(dry_send):
                     log("[dry-send] → %s：%s" % (chat, res["说"]))
                 else:
                     ok, 说 = False, ""
-                    for attempt in range(1, 4):   # 发送失败自动重试：25s/50s 退避（UI 瞬时抖动 ≠ 真失败，防丢回复）
+                    send_ts = time.time()
+                    for attempt in range(1, 4):   # 失败先 DB 确认是否真失败：OCR 验证在窗口非前台时误判高发
                         ok, 说 = send_via_ui(chat, text) if text else (True, "")
                         for p in images:
                             if not ok:
@@ -985,8 +986,18 @@ def outbox_loop(dry_send):
                             说 = (说 + "｜" if 说 else "") + "+%d图" % len(images)
                         if ok:
                             break
+                        if text and _dbd is not None and _detect_mode() == "db":
+                            time.sleep(4)   # 等自发消息落库
+                            try:
+                                if _dbd.confirm_self_text(text, send_ts):
+                                    ok = True
+                                    说 = (说 + "｜DB确认送达") if 说 else "DB确认送达"
+                                    log("✓(DB确认) → %s：%s —— OCR 验证误判，库内有自发记录，跳过重试防重复" % (chat, text[:30]))
+                                    break
+                            except Exception:
+                                pass
                         if attempt < 3:
-                            log("↻ 发送未确认（第 %d 次）：%s → %ds 后自动重试" % (attempt, str(说)[:36], 25 * attempt))
+                            log("↻ 发送真失败（第 %d 次）：%s → %ds 后自动重试" % (attempt, str(说)[:36], 25 * attempt))
                             time.sleep(25 * attempt)
                     res = {"ok": ok, "说": 说}
                     log("%s → %s：%s%s" % ("✓" if ok else "✗", chat, text[:40],
@@ -1608,15 +1619,18 @@ def _detect_mode():
     return v[0]
 
 
-_DB = {"fallback": False, "fail": 0, "probe_ts": 0.0}
+_DB = {"fallback": False, "fail": 0, "probe_ts": 0.0, "pending": []}
 
 
 def _db_deliver(rows):
-    """同会话合并投递（push 有 5s 同会话节流，逐条推会丢第二条）。返回投递会话数。"""
+    """同会话合并投递（push 有 5s 同会话节流，逐条推会丢第二条）。节流被拦的进暂存队列下轮重试。"""
+    for m in _DB.get("pending", []):
+        rows = [m] + rows
+    _DB["pending"] = []
+    n = 0
     by = {}
     for m in rows:
         by.setdefault(m["title"], []).append(m)
-    n = 0
     for title, ms in by.items():
         text = "\n".join(m["text"] for m in ms if m.get("text"))
         img = next((m.get("image_path") for m in ms if m.get("image_path")), None)
@@ -1624,13 +1638,22 @@ def _db_deliver(rows):
                      is_group=ms[-1].get("is_group"), image_path=img)
         log("【DB】%s ｜ %d 条(lid %s…%s) → %s" % (
             title[:12], len(ms), ms[0]["local_id"], ms[-1]["local_id"],
-            "已推送" if ok else "未推送(闸门)"))
-        n += 1 if ok else 0
+            "已推送" if ok else "节流暂存"))
+        if ok:
+            n += 1
+        else:
+            for m in ms:
+                m["_att"] = m.get("_att", 0) + 1
+                if m["_att"] <= 2:
+                    _DB["pending"].append(m)
+                else:
+                    log("【DB】lid=%s 重试超限放弃" % m.get("local_id"))
     return n
 
 
 def _db_inbound():
     """db 模式入站：读库增量→deliver；连续失败/看门狗→自动回退 OCR，恢复后自动切回。"""
+    global _DB
     if _DB["fallback"]:
         if time.time() - _DB["probe_ts"] >= 60:
             _DB["probe_ts"] = time.time()

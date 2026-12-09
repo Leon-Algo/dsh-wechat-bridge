@@ -317,6 +317,48 @@ def _save_cursor(cur):
     os.replace(tmp, CURSOR_FILE)
 
 
+def confirm_self_text(fragment: str, since_ts: float) -> bool:
+    """发送送达确认：库内查自发消息是否含给定文本片段（时间窗 60s 容差）。
+    OCR 发送验证在窗口非前台时误判高发，以库内自发记录为送达凭据。"""
+    try:
+        with open(KEYS_FILE, encoding="utf-8") as f:
+            keys = json.load(f)
+        db_dir = keys["_db_dir"]
+        plain = _decrypt_rel(db_dir, REL, keys[REL]["enc_key"], "confirm")
+        conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
+        try:
+            if _state.get("self_rowid") is None:
+                for rid, un in conn.execute("SELECT rowid, user_name FROM Name2Id"):
+                    if str(un) == SELF_WXID:
+                        _state["self_rowid"] = rid
+                        break
+            sr = _state.get("self_rowid")
+            if sr is None:
+                return False
+            frag = "".join(str(fragment).split())[:24]
+            if not frag:
+                return False
+            tables = [r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")]
+            for tbl in tables:
+                for (content, flag) in conn.execute(
+                        f"SELECT message_content, WCDB_CT_message_content FROM {tbl} "
+                        f"WHERE real_sender_id=? AND create_time>=?",
+                        (sr, int(since_ts) - 60)):
+                    c = _decompress(content, flag) or ""
+                    if frag in "".join(c.split()):
+                        return True
+            return False
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    except Exception as e:
+        _log("confirm_self_text 异常:", repr(e))
+        return False
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
