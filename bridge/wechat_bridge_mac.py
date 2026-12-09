@@ -928,6 +928,24 @@ def _is_harness_marker(line):
         t.startswith(("Compression FAILED", "Compressed m"))
 
 
+_RECEIPT_TEXTS = {"收到，正在处理，稍等～"}
+
+
+def _receipt_off():
+    """预回复关闭判定：配置「收到回执」=false 即拦截（30s 缓存，host 缓存配置时桥侧兜底）。"""
+    v = getattr(_receipt_off, "_cache", None)
+    now = time.time()
+    if v is None or now - v[1] >= 30:
+        try:
+            with open("/Users/leon/.dsh/wechat-bridge-config.json", encoding="utf-8") as f:
+                off = json.load(f).get("收到回执") is False
+        except Exception:
+            off = False
+        _receipt_off._cache = (off, now)
+        return off
+    return v[0]
+
+
 def outbox_loop(dry_send):
     log("出站轮询已启动（每 %.0f 秒）" % OUTBOX_POLL_SEC)
     while True:
@@ -952,6 +970,12 @@ def outbox_loop(dry_send):
                     if not text and not images:
                         http_json("/dsh-wechat-bridge/outbox/ack",
                                   {"ok": True, "chat": chat, "说": "已拦截系统标记行，未发送"})
+                        continue
+                    # 预回复闸（12-09 用户裁决关闭）：host「即时回执」有配置缓存延迟时桥侧兜底丢弃
+                    if text in _RECEIPT_TEXTS and not images and _receipt_off():
+                        http_json("/dsh-wechat-bridge/outbox/ack",
+                                  {"ok": True, "chat": chat, "说": "预回复已按配置关闭，桥侧拦截"})
+                        log("🛡 拦截预回复固定话术（收到回执=false）")
                         continue
                 # 外网 markdown 图兜底摘取（对齐 win:1329-1338）：host 只摘本机图，
                 # 外网图留在正文会以整串链接文字发出（复用终审遗漏清单 #6）
