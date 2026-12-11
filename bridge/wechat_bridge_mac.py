@@ -937,7 +937,7 @@ def _receipt_off():
     now = time.time()
     if v is None or now - v[1] >= 30:
         try:
-            with open("/Users/leon/.dsh/wechat-bridge-config.json", encoding="utf-8") as f:
+            with open("/Users/leon/.dsh/wechat-bridge-detect.json", encoding="utf-8") as f:
                 off = json.load(f).get("收到回执") is False
         except Exception:
             off = False
@@ -1634,7 +1634,7 @@ def _detect_mode():
     now = time.time()
     if v is None or now - v[1] >= 30:
         try:
-            with open("/Users/leon/.dsh/wechat-bridge-config.json", encoding="utf-8") as f:
+            with open("/Users/leon/.dsh/wechat-bridge-detect.json", encoding="utf-8") as f:
                 m = str(json.load(f).get("检测模式") or "db").strip().lower()
         except Exception:
             m = "db"
