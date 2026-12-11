@@ -520,7 +520,15 @@ def _send_via_ui(chat, text):
     png = os.path.join(STATE_DIR, "wx_send0.png")
     title, _ = read_open_chat(info, png)
     if not title:
-        return False, "没有已打开的会话——请先在微信里打开「%s」" % chat
+        # db 模式不再自动巡访会话，微信常处于「无打开会话」态（2026-12-11 实锤：3 连败丢回复）。
+        # 点侧栏打开目标会话再发（窗口不可见时仍失败，如实上报）。
+        info0 = window_info() or info
+        if not (info0 and open_chat_by_click(chat, info0)):
+            return False, "没有已打开的会话，且点侧栏未命中「%s」（请把微信窗口带到可见桌面）" % chat
+        time.sleep(0.3)
+        title, _ = read_open_chat(window_info() or info, os.path.join(STATE_DIR, "wx_send0.png"))
+        if not title:
+            return False, "点侧栏后仍读不到会话标题（目标：%s），拒绝盲发" % chat
     nc, nt = norm(chat), norm(title)
     if nc not in nt and nt not in nc:
         # 目标会话没开着：先点侧栏打开再发。调度器刚把窗口切去别的会话时回复不再失败；
@@ -823,7 +831,15 @@ def _send_image_via_ui(chat, src):
     png = os.path.join(STATE_DIR, "wx_send0.png")
     title, _ = read_open_chat(info, png)
     if not title:
-        return False, "没有已打开的会话——请先在微信里打开「%s」" % chat
+        # db 模式不再自动巡访会话，微信常处于「无打开会话」态（2026-12-11 实锤：3 连败丢回复）。
+        # 点侧栏打开目标会话再发（窗口不可见时仍失败，如实上报）。
+        info0 = window_info() or info
+        if not (info0 and open_chat_by_click(chat, info0)):
+            return False, "没有已打开的会话，且点侧栏未命中「%s」（请把微信窗口带到可见桌面）" % chat
+        time.sleep(0.3)
+        title, _ = read_open_chat(window_info() or info, os.path.join(STATE_DIR, "wx_send0.png"))
+        if not title:
+            return False, "点侧栏后仍读不到会话标题（目标：%s），拒绝盲发" % chat
     nc, nt = norm(chat), norm(title)
     if nc not in nt and nt not in nc:
         info0 = window_info()
