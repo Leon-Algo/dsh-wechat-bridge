@@ -46,6 +46,7 @@ CRASH_REWIND = 50
 _PLACEHOLDER = {3: "（发来一张图片）", 34: "（发来一段语音）", 43: "（发来一个视频）",
                 47: "（发来一个表情）"}
 _TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+_URL_RE = re.compile(r"<url>(.*?)</url>", re.S)
 
 
 def _log(*a):
@@ -127,7 +128,11 @@ def _text_for(ltype, content, ctflag):
     if ltype == 49:
         xml = _decompress(content, ctflag) or ""
         m = _TITLE_RE.search(xml)
-        return "（链接/文件）" + (m.group(1).strip()[:60] if m else "")
+        u = _URL_RE.search(xml)
+        title = (m.group(1).strip()[:60] if m else "")
+        url = (u.group(1).strip() if u else "")
+        base = "（公众号文章）" + title if title else "（链接/文件）"
+        return base + ("\n" + url if url else "")
     return _PLACEHOLDER.get(ltype, "")
 
 
@@ -223,6 +228,8 @@ def db_poll(log=None, force=False):
                     st["last_local_id"] = max(st.get("last_local_id", 0), lid)
                     if sr is not None and rsid == sr:
                         continue
+                    # 4.x 类型字段高位带标志位（如 0x500000031 的低 32 位才是 49）——按掩码取基类型
+                    ltype = ltype & 0xFFFFFFFF
                     image_path = None
                     if ltype == 3:
                         try:
