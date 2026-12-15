@@ -13,9 +13,24 @@ OUT="${3:-$HOME/.dsh/wx-mac-bridge/patrol.log}"
 
 notify() { osascript -e "display notification \"$1\" with title \"微信桥巡检\"" >/dev/null 2>&1 || true; }
 
+# 桥进程存活告警（12-15 立：桥静默死亡两天无人发现的教训）——只在 存活→死亡 跳变时告警一次，不刷屏
+bridge_alive_alarm() {
+  local OUT="$1"
+  local STATE="$HOME/.dsh/wx-mac-bridge/patrol_alive.state"
+  local ALIVE PREV
+  ALIVE=$(pgrep -f "wechat_bridge(_mac)?[.]py --dsh" >/dev/null 2>&1 && echo 1 || echo 0)
+  PREV=$(cat "$HOME/.dsh/wx-mac-bridge/patrol_alive.state" 2>/dev/null || echo 1)
+  echo "$ALIVE" > "$STATE"
+  if [ "$ALIVE" = "0" ] && [ "$PREV" = "1" ]; then
+    echo "[$(date '+%m-%d %H:%M:%S')] 桥进程不存在（看门狗拉起失败或反复崩溃），请检查" >> "$OUT"
+    osascript -e 'display notification "微信桥进程不存在，请检查" with title "微信桥巡检"' >/dev/null 2>&1 || true
+  fi
+}
+
 one_scan() {
   [ -f "$LOG" ] || return 0
   [ -f "$POS" ] || echo 0 > "$POS"
+  bridge_alive_alarm "$OUT"
   TOTAL=$(wc -l < "$LOG" | tr -d ' ')
   LAST=$(cat "$POS" 2>/dev/null || echo 0)
   if [ "$TOTAL" -lt "$LAST" ]; then LAST=0; fi   # 日志轮转后重置

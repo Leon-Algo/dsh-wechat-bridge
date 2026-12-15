@@ -140,13 +140,13 @@ def click_at(x_pt, y_pt):
 
 # ---------------- HTTP ----------------
 
-COOKIE_FILE = "/Users/leon/.dsh/wx-mac-bridge/dsh_cookie.txt"
+TOKEN_FILE = "/Users/leon/.dsh/wx-mac-bridge/dsh_token"
 
 
-def _dsh_cookie():
-    """DSH Web 界面的已登录 Cookie（主人从浏览器复制，600 文件存放）；缺失返回空。"""
+def _dsh_credential():
+    """DSH API 凭证（主人从已登录浏览器复制的 Cookie 串，600 文件存放）；缺失返回空。"""
     try:
-        with open(COOKIE_FILE, encoding="utf-8") as f:
+        with open(TOKEN_FILE, encoding="utf-8") as f:
             v = f.read().strip()
         return v.splitlines()[0].strip() if v else ""
     except Exception:
@@ -159,9 +159,11 @@ def http_json(path, payload=None, method=None):
     headers = {"content-type": "application/json"}
     if TOKEN:
         headers["x-bridge-token"] = TOKEN
-    ck = _dsh_cookie()
+    ck = _dsh_credential()
     if ck:
+        # 双头保险：Cookie 头（新鉴权插件的签发 Cookie）+ Bearer（若未来支持）
         headers["Cookie"] = ck
+        headers["Authorization"] = "Bearer " + ck
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         method = method or "POST"
