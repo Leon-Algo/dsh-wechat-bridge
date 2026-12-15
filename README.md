@@ -211,7 +211,7 @@ Mac 上微信 4.2 的库是 SQLCipher 加密且内存不落明文密钥，读库
   python3 bridge/wechat_bridge.py --dsh http://127.0.0.1:62890 --dry-send
   python3 bridge/wechat_bridge.py --dsh http://127.0.0.1:62890 --aliases "小号昵称,Leon"
   ```
-- **运维**：日志带时间戳、超 5MB 自动轮转；`tools/watchdog.sh` 可在桥进程意外退出时经 `/bridge/start` 正门拉起（`bash tools/install_watchdog.sh install` 装 LaunchAgent，实测 kill -9 后 8 秒自愈）。host.js 含 macOS 守卫（`process.platform === 'darwin'`）：新 Mac 首跑不再被「装依赖」（Windows-only pip 包）卡死，桥解释器按系统路径兜底查找；Windows 分支一行未动。
+- **运维**：日志带时间戳、超 5MB 自动轮转。桥随 DSH 同步启停：插件加载后按「总开关」自动拉起桥接（崩溃 10 秒自愈；手动「停止」或 DSH 退出不复活），设置页顶部红绿灯一眼看可用性——不需要任何外部守护进程。host.js 含 macOS 守卫（`process.platform === 'darwin'`）：新 Mac 首跑不再被「装依赖」（Windows-only pip 包）卡死，桥解释器按系统路径兜底查找；Windows 分支一行未动。
 - **实测过的坑（2026-11-27）**：
   - **合成鼠标其实可用**（2026-12-01 纠正 2026-11-27 的误判）：`CGEventPost` 点击微信 4.2 自绘侧栏，3 会话轮换 10/10 成功（avg 1.46s）。早先 13 次探针失败是**坐标系/注入方式**问题——必须用屏幕点坐标 = `CGWindowBounds` 原点 + 截图像素/scale（Retina=2），且点击前先 `activate` 微信。多会话调度器就建立在这个原语上。
   - Cmd+F 搜索→回车**必然落进搜一搜网页**且面板 Esc/Cmd+W 都关不掉（只能重启=登出）——所以切换会话只走侧栏点击，绝不碰搜索。

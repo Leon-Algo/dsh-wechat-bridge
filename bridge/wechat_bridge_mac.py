@@ -1827,7 +1827,7 @@ def receive_loop(once=False, debug=False):
 
 def doctor():
     """环境自检（--doctor）：权限 / 工具 / 窗口 / OCR / 配置 / 连通性一次体检。
-    全过退出 0，任一不过退出 1——装机、排查、watchdog 前置检查都用它。"""
+    全过退出 0，任一不过退出 1——装机、排查、改动验收都用它。"""
     checks = []
 
     def ck(name, ok, note=""):
@@ -1875,7 +1875,7 @@ def doctor():
     r2 = http_json("/dsh-wechat-bridge/bridge/status")
     running = isinstance(r2, dict) and r2.get("运行中") is True
     ck("host 桥进程登记", running,
-       "" if running else "host 认为桥没在跑（watchdog 会在 60s 内拉起，或设置页手动启动）")
+       "" if running else "host 认为桥没在跑（重启 DSH 会自动拉起，或设置页手动启动）")
     bad = [i for i, ok in enumerate(checks) if not ok]
     print("\n自检结果：%d/%d 通过%s" % (len(checks) - len(bad), len(checks),
                                        "" if not bad else "（❌ 项见上）"))
