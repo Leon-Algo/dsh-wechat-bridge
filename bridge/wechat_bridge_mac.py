@@ -140,12 +140,28 @@ def click_at(x_pt, y_pt):
 
 # ---------------- HTTP ----------------
 
+COOKIE_FILE = "/Users/leon/.dsh/wx-mac-bridge/dsh_cookie.txt"
+
+
+def _dsh_cookie():
+    """DSH Web 界面的已登录 Cookie（主人从浏览器复制，600 文件存放）；缺失返回空。"""
+    try:
+        with open(COOKIE_FILE, encoding="utf-8") as f:
+            v = f.read().strip()
+        return v.splitlines()[0].strip() if v else ""
+    except Exception:
+        return ""
+
+
 def http_json(path, payload=None, method=None):
     url = DSH + path
     data = None
     headers = {"content-type": "application/json"}
     if TOKEN:
         headers["x-bridge-token"] = TOKEN
+    ck = _dsh_cookie()
+    if ck:
+        headers["Cookie"] = ck
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         method = method or "POST"
