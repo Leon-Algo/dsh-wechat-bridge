@@ -14,6 +14,7 @@
   - 绝不向调用方抛异常：失败返回 None
 """
 import hashlib
+import html
 import json
 import os
 import re
@@ -47,6 +48,41 @@ _PLACEHOLDER = {3: "（发来一张图片）", 34: "（发来一段语音）", 4
                 47: "（发来一个表情）"}
 _TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
 _URL_RE = re.compile(r"<url>(.*?)</url>", re.S)
+_FWD_ITEM_PH = {2: "[图片]", 3: "[视频]", 4: "[语音]", 5: "[链接]", 6: "[文件]",
+                8: "[名片]", 9: "[位置]"}
+_FWD_MAX = 50
+
+
+def _xml_g(pat, s, default=""):
+    m = re.search(pat, s, re.S)
+    return html.unescape(m.group(1)).strip() if m else default
+
+
+def _forward_digest(xml):
+    """合并转发（聊天记录）卡片：提取各条「发送者+内容摘要」，上限 50 条。
+    供掌柜直接总结群聊内容；无 recordinfo 数据项返回空串走原 title+url 逻辑。"""
+    items = re.findall(r"<data_item[^>]*>(.*?)</data_item>", xml, re.S)
+    if not items:
+        return ""
+    lines = []
+    for it in items[:_FWD_MAX]:
+        who = _xml_g(r"<sourcename>(.*?)</sourcename>", it) or "某人"
+        dt = _xml_g(r"<datatype>\s*(\d+)", it)
+        body = (_xml_g(r"<datadesc>(.*?)</datadesc>", it)
+                or _xml_g(r"<datatitle>(.*?)</datatitle>", it)
+                or _FWD_ITEM_PH.get(int(dt or 0), ""))
+        body = re.sub(r"\s+", " ", body)[:200] if body else ""
+        lines.append(f"{who}：{body}" if body else f"{who}：（无文本内容）")
+    head = _xml_g(r"<title>(.*?)</title>", xml)[:40]
+    out = "（聊天记录）" + (head + "\n" if head else "")
+    out += "\n".join(f"{i}. {ln}" for i, ln in enumerate(lines, 1))
+    try:
+        total = int(_xml_g(r"<datacount>\s*(\d+)", xml, "0"))
+    except ValueError:
+        total = len(items)
+    if total > _FWD_MAX:
+        out += f"\n…（共 {total} 条，已截取前 {_FWD_MAX} 条）"
+    return out
 
 
 def _log(*a):
@@ -127,6 +163,10 @@ def _text_for(ltype, content, ctflag):
         return _decompress(content, ctflag)
     if ltype == 49:
         xml = _decompress(content, ctflag) or ""
+        if "<recordinfo>" in xml:
+            digest = _forward_digest(xml)
+            if digest:
+                return digest
         m = _TITLE_RE.search(xml)
         u = _URL_RE.search(xml)
         title = (m.group(1).strip()[:60] if m else "")
