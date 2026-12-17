@@ -60,8 +60,11 @@ def _xml_g(pat, s, default=""):
 
 def _forward_digest(xml):
     """合并转发（聊天记录）卡片：提取各条「发送者+内容摘要」，上限 50 条。
-    供掌柜直接总结群聊内容；无 recordinfo 数据项返回空串走原 title+url 逻辑。"""
-    items = re.findall(r"<data_item[^>]*>(.*?)</data_item>", xml, re.S)
+    兼容两种形态：recordinfo 直挂 appmsg（data_item）与 recorditem CDATA 内嵌
+    （dataitem 无下划线，4.x 实测形态，2026-12-17 真实样本）。无数据项返回空串。"""
+    seg = re.search(r"<recordinfo>(.*?)</recordinfo>", xml, re.S)
+    seg = seg.group(1) if seg else xml
+    items = re.findall(r"<data_?item(?:\s[^>]*)?>(.*?)</data_?item>", seg, re.S)
     if not items:
         return ""
     lines = []
@@ -76,10 +79,12 @@ def _forward_digest(xml):
     head = _xml_g(r"<title>(.*?)</title>", xml)[:40]
     out = "（聊天记录）" + (head + "\n" if head else "")
     out += "\n".join(f"{i}. {ln}" for i, ln in enumerate(lines, 1))
+    total = len(items)
+    mc = _xml_g(r"<datacount>\s*(\d+)", seg) or _xml_g(r'<datalist count="(\d+)"', seg)
     try:
-        total = int(_xml_g(r"<datacount>\s*(\d+)", xml, "0"))
+        total = max(total, int(mc)) if mc else total
     except ValueError:
-        total = len(items)
+        pass
     if total > _FWD_MAX:
         out += f"\n…（共 {total} 条，已截取前 {_FWD_MAX} 条）"
     return out
