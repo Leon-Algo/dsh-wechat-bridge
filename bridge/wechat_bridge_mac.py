@@ -165,10 +165,12 @@ def _dsh_authority():
         return ""
 
 
-def http_json(path, payload=None, method=None):
+def http_json(path, payload=None, method=None, extra_headers=None):
     url = DSH + path
     data = None
     headers = {"content-type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
     if TOKEN:
         headers["x-bridge-token"] = TOKEN
     ck = _dsh_credential()
@@ -535,9 +537,51 @@ def frontmost_app():
     return out.strip() if rc == 0 and out.strip() else None
 
 
+def _归还焦点(prev_app):
+    """发送结束（成功/失败/拒发）把前台还给用户。只在「当前前台还是微信」时动作——
+    用户自己切走了就不抢。12-19 实弹：拒发路径此前不归还，微信一直占着用户前台。"""
+    try:
+        if not prev_app or "微信" in prev_app or "WeChat" in prev_app:
+            return
+        now = frontmost_app()
+        if now and ("微信" in now or "WeChat" in now):
+            run(["open", "-a", prev_app], timeout=15)
+    except Exception:
+        pass
+
+
+# —— 发送重试队列（12-19 W36）：✗ 不再等于丢弃。5 分钟一档、连首败共 5 次，
+#    队列落盘随桥重启续命；发送走同一条 send_via_ui 链（草稿保护/焦点归还天然生效）。
+RETRY_INTERVAL_SEC = 300
+RETRY_MAX = 5
+PENDING_FILE = os.path.join(STATE_DIR, "pending_send.json")
+
+
+def _load_pending():
+    try:
+        with open(PENDING_FILE, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, list) else []
+    except Exception:
+        return []
+
+
+def _save_pending(items):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(PENDING_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+    except Exception as e:
+        log("重试队列落盘失败:", repr(e))
+
+
 def send_via_ui(chat, text):
     with _UI_LOCK:   # 从读标题到回车复核整段独占：贴错会话比发不出严重得多
-        return _send_via_ui(chat, text)
+        prev_app = frontmost_app()   # 激活微信前记住用户前台：任何出口都归还
+        try:
+            return _send_via_ui(chat, text)
+        finally:
+            _归还焦点(prev_app)
 
 
 def _send_via_ui(chat, text):
@@ -818,7 +862,11 @@ def _fetch_image(src):
 
 def send_image_via_ui(chat, src):
     with _UI_LOCK:
-        return _send_image_via_ui(chat, src)
+        prev_app = frontmost_app()   # 激活微信前记住用户前台：任何出口都归还
+        try:
+            return _send_image_via_ui(chat, src)
+        finally:
+            _归还焦点(prev_app)
 
 
 def _arm_new_rows(chat, before_texts):
@@ -999,12 +1047,81 @@ def _receipt_off():
     return v[0]
 
 
+def _send_attempt(chat, text, images):
+    """单次发送尝试（文本→图片→DB 确认兜底），返回 (ok, 说)。
+    重试队列与常规发送共用：草稿保护、焦点归还、DB 误判兜底全部同源。"""
+    send_ts = time.time()
+    ok, 说 = send_via_ui(chat, text) if text else (True, "")
+    for p in images:
+        if not ok:
+            break
+        ok_i, 说_i = send_image_via_ui(chat, p)
+        ok, 说 = ok_i, ((说 + "｜" if 说 else "") + 说_i)
+    if ok and images:
+        说 = (说 + "｜" if 说 else "") + "+%d图" % len(images)
+    if not ok and text and _dbd is not None and _detect_mode() == "db":
+        time.sleep(4)   # 等自发消息落库
+        try:
+            if _dbd.confirm_self_text(text, send_ts):
+                return True, ((说 + "｜DB确认送达") if 说 else "DB确认送达")
+        except Exception:
+            pass
+    return ok, 说
+
+
+def _drain_retry_queue(dry_send):
+    """重试队列到点即试（5 分钟一档、连首败共 5 次），与常规发送同一条链。
+    成败都 ack 给 host 记账；放弃或成功即出队。"""
+    队列 = _load_pending()
+    if not 队列:
+        return
+    now = time.time()
+    剩, 变 = [], False
+    for it in 队列:
+        if now < float(it.get("next_ts") or 0):
+            剩.append(it)
+            continue
+        chat = str(it.get("chat") or "").strip()
+        text = str(it.get("text") or "")
+        images = [str(p) for p in (it.get("images") or [])]
+        tries = int(it.get("tries") or 0) + 1
+        if dry_send:
+            log("[dry-send] 重试队列(第 %d 次) → %s：%s" % (tries, chat, text[:30]))
+            变 = True   # dry 只演练：出队不入回
+            continue
+        ok, 说 = _send_attempt(chat, text, images)
+        if ok:
+            log("✓(重试第 %d 次) → %s：%s" % (tries, chat, text[:30]))
+            sent_echo[(chat, norm(text))] = time.time()
+            sent_texts[norm(text)] = time.time()
+            muted_until[norm(chat)] = time.time() + 15
+            save_state()
+            http_json("/dsh-wechat-bridge/outbox/ack",
+                      {"ok": True, "chat": chat, "说": "重试队列第 %d 次补投成功" % tries})
+            变 = True   # 成功出队
+        elif tries >= RETRY_MAX:
+            log("✗(重试放弃) → %s：%s —— 已试 %d 次，末错：%s" % (chat, text[:30], tries, str(说)[:60]))
+            http_json("/dsh-wechat-bridge/outbox/ack",
+                      {"ok": False, "chat": chat, "说": "重试队列 %d 次均失败：%s" % (tries, str(说)[:60])})
+            变 = True   # 放弃出队
+        else:
+            it["tries"], it["next_ts"], it["末错"] = tries, now + RETRY_INTERVAL_SEC, str(说)[:80]
+            log("↻(重试第 %d/%d 次失败) → %s：%s → %d 分钟后再试"
+                % (tries, RETRY_MAX, chat, str(说)[:36], RETRY_INTERVAL_SEC // 60))
+            剩.append(it)
+            变 = True
+    if 变:
+        _save_pending(剩)
+
+
 def outbox_loop(dry_send):
     log("出站轮询已启动（每 %.0f 秒）" % OUTBOX_POLL_SEC)
     while True:
         time.sleep(OUTBOX_POLL_SEC)
+        _drain_retry_queue(dry_send)
         try:
-            r = http_json("/dsh-wechat-bridge/outbox")
+            r = http_json("/dsh-wechat-bridge/outbox",
+                          extra_headers={"x-pending": str(len(_load_pending()))})
             if not r.get("ok"):
                 continue
             for item in r.get("消息") or []:
@@ -1050,35 +1167,22 @@ def outbox_loop(dry_send):
                     res = {"ok": True, "说": "[dry] " + (text[:40] or "+%d图" % len(images))}
                     log("[dry-send] → %s：%s" % (chat, res["说"]))
                 else:
-                    ok, 说 = False, ""
-                    send_ts = time.time()
-                    for attempt in range(1, 4):   # 失败先 DB 确认是否真失败：OCR 验证在窗口非前台时误判高发
-                        ok, 说 = send_via_ui(chat, text) if text else (True, "")
-                        for p in images:
-                            if not ok:
-                                break
-                            ok_i, 说_i = send_image_via_ui(chat, p)
-                            ok, 说 = ok_i, ((说 + "｜" if 说 else "") + 说_i)
-                        if ok and images:
-                            说 = (说 + "｜" if 说 else "") + "+%d图" % len(images)
-                        if ok:
-                            break
-                        if text and _dbd is not None and _detect_mode() == "db":
-                            time.sleep(4)   # 等自发消息落库
-                            try:
-                                if _dbd.confirm_self_text(text, send_ts):
-                                    ok = True
-                                    说 = (说 + "｜DB确认送达") if 说 else "DB确认送达"
-                                    log("✓(DB确认) → %s：%s —— OCR 验证误判，库内有自发记录，跳过重试防重复" % (chat, text[:30]))
-                                    break
-                            except Exception:
-                                pass
-                        if attempt < 3:
-                            log("↻ 发送真失败（第 %d 次）：%s → %ds 后自动重试" % (attempt, str(说)[:36], 25 * attempt))
-                            time.sleep(25 * attempt)
-                    res = {"ok": ok, "说": 说}
-                    log("%s → %s：%s%s" % ("✓" if ok else "✗", chat, text[:40],
-                                           (" +%d图" % len(images)) if images else ""))
+                    ok, 说 = _send_attempt(chat, text, images)
+                    if ok:
+                        res = {"ok": True, "说": 说}
+                        log("✓ → %s：%s%s" % (chat, text[:40],
+                                              (" +%d图" % len(images)) if images else ""))
+                    else:
+                        # ✗ 不再等于丢弃：进重试队列（5 分钟一档、连首败共 5 次），
+                        # 队列发送走同一条 send_via_ui 链，草稿保护/焦点归还天然生效。
+                        队列 = _load_pending()
+                        队列.append({"chat": chat, "text": text, "images": images,
+                                     "tries": 1, "next_ts": time.time() + RETRY_INTERVAL_SEC,
+                                     "加入": time.time(), "首错": str(说)[:80]})
+                        _save_pending(队列)
+                        res = {"ok": False, "说": 说}
+                        log("✗ → %s：%s —— 进重试队列（%d 分钟后第 2 次尝试，共 %d 次上限，队列 %d 条）"
+                            % (chat, str(说)[:40], RETRY_INTERVAL_SEC // 60, RETRY_MAX, len(队列)))
                 if res["ok"]:
                     if text:
                         sent_echo[(chat, norm(text))] = time.time()
@@ -1735,7 +1839,7 @@ def _db_deliver(rows):
 
 
 def _db_inbound():
-    """db 模式入站：读库增量→deliver；连续失败/看门狗→自动回退 OCR，恢复后自动切回。"""
+    """db 模式入站：读库增量→deliver；连续失败/库结构校验失配→自动回退 OCR，恢复后自动切回。"""
     global _DB
     if _DB["fallback"]:
         if time.time() - _DB["probe_ts"] >= 60:
@@ -1755,7 +1859,7 @@ def _db_inbound():
         return 0
     if isinstance(rows, dict) and rows.get("fallback"):
         _DB["fallback"] = True
-        log("【DB】sqlite_master 失配 → 自动回退 OCR 模式")
+        log("【DB】库结构校验失配 → 自动回退 OCR 模式")
         return 0
     _DB["fail"] = 0
     return _db_deliver(rows)
@@ -1791,7 +1895,7 @@ def receive_loop(once=False, debug=False):
                     try:
                         rows = _dbd.db_poll(log=log)
                         if isinstance(rows, dict) and rows.get("fallback"):
-                            log("【DB看门狗】sqlite_master 失配（shadow 仅告警）")
+                            log("【DB库结构校验】失配（shadow 仅告警）")
                         elif rows:
                             for m in rows:
                                 log("【DB影子】%s lid=%s type=%s len=%s"

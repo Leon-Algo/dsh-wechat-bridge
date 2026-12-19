@@ -10,7 +10,7 @@
   - 方向：real_sender_id → Name2Id.rowid → username；==SELF_WXID 即自发（跳过）
   - 显示名：contact.db(备注>昵称>别名)，1h 缓存；缺失用 md5 前 8 位兜底
   - 非文本：类型占位提示（图/语音/视频/表情/链接），49 类尝试取 XML <title>
-  - 看门狗：核心骨架哈希（排除 Msg_% 动态表）失配 1-2 次按 wal 抖动重试；连续 3 次
+  - 库结构校验：核心骨架哈希（排除 Msg_% 动态表）失配 1-2 次按 wal 抖动重试；连续 3 次
     → 更新基线 + 告警一次 + 回退 OCR 一轮（桥侧探针自动切回，不再永久锁死）
   - 绝不向调用方抛异常：失败返回 None
 """
@@ -133,7 +133,7 @@ def _decrypt_rel(db_dir, rel, enc_key_hex, tag):
 def _core_schema(path):
     """核心骨架指纹（排除 Msg_% 动态表）：md5 + 对象名清单。
     每会话消息表 Msg_<chat> 与其索引（实测 _SENDERSID/_SERVERID/_SORTSEQ/_TYPE_SEQ 四件）
-    随聊天增删，且 4.x 会在 wal 里滚动建索引——属正常演进，不该击穿看门狗；
+    随聊天增删，且 4.x 会在 wal 里滚动建索引——属正常演进，不该触发回退；
     骨架只看 DeleteInfo/Name2Id 这类核心对象。读不开返回 None（交给失败计数路径）。"""
     try:
         c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -148,7 +148,7 @@ def _core_schema(path):
 
 
 def _schema_check(cur, smd5, snames, log):
-    """看门狗判定（2026-12-19 修复，替换旧「失配即永久回退」）：
+    """库结构校验判定（2026-12-19 修复，替换旧「失配即永久回退」）：
     - 无基线 → 直接落基线；
     - 哈希一致 → 连败清零；
     - 失配 1-2 次 → 视为 wal schema 事务可见性抖动，只计数重试（不回退、不换基线），读库继续；
