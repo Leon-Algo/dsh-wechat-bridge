@@ -92,7 +92,7 @@ globalThis.window = {
   } },
 }
 
-let Section = null
+const 注册表 = {}
 await import('./lib/client.js')
 const 插件 = globalThis.__插件
 插件.apply({
@@ -101,12 +101,14 @@ const 插件 = globalThis.__插件
       ? {
           inject: (evt, fn) => fn(),
           register: (meta, comp) => {
-            Section = comp
+            注册表[meta.name] = comp
             return { 名: meta.id }
           },
         }
       : undefined,
 })
+// 12-19 W36：设置全量迁侧边栏——main 槽位直接注册面板组件（原 settings.section 已撤）
+let Section = 注册表['main']
 
 const 等 = () => new Promise((r) => setTimeout(r, 0))
 const 都 = (树) => {
@@ -139,8 +141,17 @@ await 等()
 树 = 重画()
 const 文字 = 都(树).map((n) => 绳(n)).join(' | ')
 断言('拉到了 /state', 拉了几次 >= 1, 拉了几次)
-断言('有「不回谁（屏蔽）」这一栏', 文字.includes('不回谁（屏蔽）'), 文字.slice(0, 200))
-断言('有「单独绑定」', 文字.includes('单独绑定'), 文字.slice(0, 400))
+断言('红绿灯卡（HealthCard 组件）挂载在面板顶部', 都(树).some((n) => typeof n.type === 'function'), 都(树).map((n) => String(n.type)).join('|'))
+断言('状态页有待发队列行', 都(树).map((n) => 绳(n)).join('|').includes('待发队列'), 都(树).map(绳).join('|').slice(0, 300))
+
+// 切到「配置」页签再跑配置断言
+const 配置页签 = 找按钮(树, '配置')
+断言('「配置」页签在', !!配置页签, 都(树).filter((n) => n.type === 'button').map(绳))
+配置页签.props.onClick()
+树 = 重画()
+const 配置文字 = 都(树).map((n) => 绳(n)).join(' | ')
+断言('配置页有「不回谁（屏蔽）」这一栏', 配置文字.includes('不回谁（屏蔽）'), 配置文字.slice(0, 200))
+断言('配置页有「单独绑定」', 配置文字.includes('单独绑定'), 配置文字.slice(0, 400))
 断言('默认会话下拉选中了 session-aaa', !!都(树).find((n) => n.type === 'select' && n.props.value === 'session-aaa'), 都(树).filter((n) => n.type === 'select').map((n) => n.props.value))
 
 // 3 加一个「不回谁」
@@ -218,6 +229,16 @@ await 等()
 const 提示 = 都(树).map((n) => 绳(n)).join(' ')
 断言('半截行被拦住了（提示要补聊天名）', /缺聊天名|补上再存/.test(提示), 提示.slice(-300))
 断言('半截行没发出去', (发出去.体.绑定 || []).length === 1, 发出去.体.绑定)
+
+// 切到「工具」页签
+const 工具页签 = 找按钮(树, '工具')
+断言('「工具」页签在', !!工具页签, 都(树).filter((n) => n.type === 'button').map(绳))
+工具页签.props.onClick()
+树 = 重画()
+断言('工具页有「装依赖」按钮', !!找按钮(树, '装依赖'), 都(树).filter((n) => n.type === 'button').map(绳))
+断言('工具页有「启动/停止」', !!找按钮(树, '启动') && !!找按钮(树, '停止'), 都(树).filter((n) => n.type === 'button').map(绳))
+断言('工具页有「试一试」', !!找按钮(树, '测：发到微信') && !!找按钮(树, '测：灌一条进会话'), 都(树).filter((n) => n.type === 'button').map(绳))
+断言('工具页有「检查更新」（关于内容并入工具页）', !!找按钮(树, '检查更新'), 都(树).filter((n) => n.type === 'button').map(绳))
 
 console.log('\n渲染出来的按钮：', 都(树).filter((n) => n.type === 'button').map(绳).join(' / '))
 // 设置页里有 4 秒一次的轮询，不手动退 node 会一直挂着
