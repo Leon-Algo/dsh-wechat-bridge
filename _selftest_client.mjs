@@ -141,6 +141,7 @@ await 等()
 树 = 重画()
 const 文字 = 都(树).map((n) => 绳(n)).join(' | ')
 断言('拉到了 /state', 拉了几次 >= 1, 拉了几次)
+
 断言('根容器是滚动容器（overflowY auto，W40 滚动修复）', 树 && 树.props && 树.props.style && 树.props.style.overflowY === 'auto', 树 && 树.props && 树.props.style)
 断言('红绿灯卡（HealthCard 组件）挂载在面板顶部', 都(树).some((n) => typeof n.type === 'function'), 都(树).map((n) => String(n.type)).join('|'))
 断言('状态页有待发队列行', 都(树).map((n) => 绳(n)).join('|').includes('待发队列'), 都(树).map(绳).join('|').slice(0, 300))
