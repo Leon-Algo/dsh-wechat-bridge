@@ -74,13 +74,13 @@ m._drain_retry_queue(False)
 断言("到点重试成功后出队", m._load_pending() == [], m._load_pending())
 断言("成功有 ack 记账", any(p and p.get("ok") is True and "补投" in str(p.get("说")) for _, p in acks), acks)
 
-# 上限放弃：连败到 5 次出队并 ack 失败
-队列 = [{"chat": "甲", "text": "x", "images": [], "tries": 5, "next_ts": 0, "加入": 0}]
+# 上限放弃：连败到上限（现 60）出队并 ack 失败
+队列 = [{"chat": "甲", "text": "x", "images": [], "tries": m.RETRY_MAX, "next_ts": 0, "加入": 0}]
 m._save_pending(队列)
 m.send_via_ui = lambda chat, text: (False, "还是不行")
 acks.clear()
 m._drain_retry_queue(False)
-断言("连败 5 次放弃出队", m._load_pending() == [])
+断言("连败到上限放弃出队", m._load_pending() == [])
 断言("放弃有失败 ack", any(p and p.get("ok") is False for _, p in acks), acks)
 
 # 未到点的条目不动
@@ -96,6 +96,24 @@ m._drain_retry_queue(True)
 # 队列文件持久化（重启续命）
 m._save_pending([{"chat": "丁", "text": "w", "images": ["a.png"], "tries": 1, "next_ts": 0, "加入": 0}])
 断言("队列落盘可回读", m._load_pending()[0]["chat"] == "丁")
+
+# ---------- 空闲门闸（W41）：用户键鼠活动中不发送 ----------
+动作 = []
+m.send_via_ui = lambda chat, text: (动作.append("发送"), (True, "已发送"))[1]
+m.http_json = lambda path, payload=None, method=None, extra_headers=None: {"ok": True}
+m._系统输入空闲秒 = lambda: 2.0
+m._save_pending([{"chat": "己", "text": "idle", "images": [], "tries": 0, "max_tries": 12, "next_ts": 0, "加入": 0}])
+m._drain_retry_queue(False)
+断言("空闲<5s 门闸挡住不发送", 动作 == [], 动作)
+断言("门闸延迟后条目仍在队列且 tries+1", m._load_pending() and m._load_pending()[0]["tries"] == 1, m._load_pending())
+m._系统输入空闲秒 = lambda: 8.0
+q = m._load_pending()
+for i in q:
+    i["next_ts"] = 0   # 模拟 60 秒已过
+m._save_pending(q)
+m._drain_retry_queue(False)
+断言("空闲≥5s 门闸放行发送", 动作 != [], 动作)
+断言("放行后条目出队", m._load_pending() == [])
 
 # ---------- 3. 待发计数随 outbox 轮询上报 ----------
 计数 = {}

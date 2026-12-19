@@ -592,8 +592,8 @@ def _草稿判定(raw, 残文):
 
 # —— 发送重试队列（12-19 W36）：✗ 不再等于丢弃。5 分钟一档、连首败共 5 次，
 #    队列落盘随桥重启续命；发送走同一条 send_via_ui 链（草稿保护/焦点归还天然生效）。
-RETRY_INTERVAL_SEC = 300
-RETRY_MAX = 5
+RETRY_INTERVAL_SEC = 60    # 12-20 W41：门闸前置后重试只是「查空闲」零打扰，可 60s 一档
+RETRY_MAX = 60             # 60 次 × 60s = 1 小时覆盖
 PENDING_FILE = os.path.join(STATE_DIR, "pending_send.json")
 
 
@@ -1073,9 +1073,26 @@ def _receipt_off():
     return v[0]
 
 
+def _系统输入空闲秒():
+    """系统级键鼠空闲秒数（合并会话态）。查询零打扰；Quartz 不可用返回 None（门闸放行）。"""
+    try:
+        import Quartz
+        return Quartz.CGEventSourceSecondsSinceLastEventType(
+            Quartz.kCGEventSourceStateCombinedSessionState, Quartz.kCGAnyInputEventType)
+    except Exception:
+        return None
+
+
 def _send_attempt(chat, text, images):
     """单次发送尝试（文本→图片→DB 确认兜底），返回 (ok, 说)。
     重试队列与常规发送共用：草稿保护、焦点归还、DB 误判兜底全部同源。"""
+    # 空闲门闸（12-20 W41 根治窗口抢占）：系统键鼠空闲 <5s = 用户正在打字/操作，
+    # 本轮直接放弃（队列 60s 后自然重试）——绝不激活微信抢用户前台。
+    # 查询本身零打扰（CGEventSource 只读系统输入时间戳）。AX 免激活路线已实验排除：
+    # 微信 4.2 的 AX 树只暴露菜单栏，聊天 UI 不在 AX 树里（自绘 UI）。
+    空闲 = _系统输入空闲秒()
+    if 空闲 is not None and 空闲 < 5.0:
+        return False, "系统键鼠空闲仅 %.1f 秒（用户正在操作），空闲门闸延迟本轮" % 空闲
     send_ts = time.time()
     ok, 说 = send_via_ui(chat, text) if text else (True, "")
     for p in images:
