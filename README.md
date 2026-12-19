@@ -1,4 +1,4 @@
-# 通到微信（dsh-wechat-bridge）
+# 微信自动化（dsh-wechat-bridge）
 
 > **这是修改版**：上游是 [Yuuyuko-uu/dsh-wechat-bridge](https://github.com/Yuuyuko-uu/dsh-wechat-bridge)（作者 Yuuyuko-uu，MIT）。本仓库（[thawline/dsh-wechat-bridge](https://github.com/thawline/dsh-wechat-bridge)）在原版基础上补了一批「实际用起来会疼」的地方，具体见文末「相对原版的改动」。
 
@@ -27,7 +27,7 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 或 设置 → 插件 → 安装，填 `github:thawline/dsh-wechat-bridge`。
 
-装完**重启一次 DSH**，打开 **设置 → 通到微信**。
+装完**重启一次 DSH**，打开 **设置 → 微信自动化**（左侧栏也有「微信自动化」面板）。
 
 ## 第一次用（三步）
 

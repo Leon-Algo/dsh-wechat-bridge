@@ -767,9 +767,9 @@ def main():
         文本 = str(原因)
         缺 = ""
         if "No module named 'numpy'" in 文本 or "No module named \"numpy\"" in 文本:
-            缺 = "（缺 numpy —— 设置 → 通到微信，点一次「装依赖」，装完重启桥接）"
+            缺 = "（缺 numpy —— 设置 → 微信自动化，点一次「装依赖」，装完重启桥接）"
         elif "No module named" in 文本:
-            缺 = "（缺 Python 包 —— 设置 → 通到微信，点一次「装依赖」）"
+            缺 = "（缺 Python 包 —— 设置 → 微信自动化，点一次「装依赖」）"
         if uia_坏["连败"] >= 3 and time.time() >= uia_坏["到"]:
             uia_坏["到"] = time.time() + 300
             log(
