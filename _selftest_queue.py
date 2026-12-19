@@ -62,7 +62,8 @@ m._drain_retry_queue(False)
 断言("草稿拒发后仍在队列（保护不旁路）", len(剩) == 1 and 剩[0]["tries"] == 2, 剩)
 断言("拒发后 next_ts 推到未来", 剩 and 剩[0]["next_ts"] > 0, 剩)
 
-# 到点+成功 → 出队
+# 到点+成功 → 出队（用户离开态：空闲 400s ≥ 阈值）
+m._系统输入空闲秒 = lambda: 400.0
 m.send_via_ui = lambda chat, text: (True, "已发送")
 acks = []
 m.http_json = lambda path, payload=None, method=None, extra_headers=None: acks.append((path, payload)) or {"ok": True}
@@ -101,12 +102,14 @@ m._save_pending([{"chat": "丁", "text": "w", "images": ["a.png"], "tries": 1, "
 动作 = []
 m.send_via_ui = lambda chat, text: (动作.append("发送"), (True, "已发送"))[1]
 m.http_json = lambda path, payload=None, method=None, extra_headers=None: {"ok": True}
+m.frontmost_app = lambda: "Finder"          # 非微信前台
+m._门闸阈值秒 = lambda: 300.0               # 默认阈值 5 分钟
 m._系统输入空闲秒 = lambda: 2.0
 m._save_pending([{"chat": "己", "text": "idle", "images": [], "tries": 0, "max_tries": 12, "next_ts": 0, "加入": 0}])
 m._drain_retry_queue(False)
 断言("空闲<5s 门闸挡住不发送", 动作 == [], 动作)
 断言("门闸延迟后条目仍在队列且 tries+1", m._load_pending() and m._load_pending()[0]["tries"] == 1, m._load_pending())
-m._系统输入空闲秒 = lambda: 8.0
+m._系统输入空闲秒 = lambda: 400.0           # 用户真离开（≥5 分钟阈值）
 q = m._load_pending()
 for i in q:
     i["next_ts"] = 0   # 模拟 60 秒已过
@@ -114,6 +117,26 @@ m._save_pending(q)
 m._drain_retry_queue(False)
 断言("空闲≥5s 门闸放行发送", 动作 != [], 动作)
 断言("放行后条目出队", m._load_pending() == [])
+
+# W44 新策略：微信本来就在前台 → 空闲 0 也放行
+动作2 = []
+m.frontmost_app = lambda: "WeChat"
+m.send_via_ui = lambda chat, text: (动作2.append("发送"), (True, "已发送"))[1]
+m._系统输入空闲秒 = lambda: 0.0
+m._save_pending([{"chat": "庚", "text": "front", "images": [], "tries": 0, "max_tries": 12, "next_ts": 0, "加入": 0}])
+m._drain_retry_queue(False)
+断言("微信在前台时空闲 0 也放行", 动作2 != [], 动作2)
+
+# W44 新策略：「立即发送」放行位 → 空闲 0 也放行（用后即清）
+动作3 = []
+m.frontmost_app = lambda: "Finder"
+m.send_via_ui = lambda chat, text: (动作3.append("发送"), (True, "已发送"))[1]
+m._系统输入空闲秒 = lambda: 0.0
+m._save_pending([{"chat": "辛", "text": "now", "images": [], "tries": 0, "max_tries": 12, "next_ts": 0, "加入": 0}])
+m._放行一次 = True
+m._drain_retry_queue(False)
+断言("立即发送放行位生效", 动作3 != [], 动作3)
+断言("放行位用后即清", m._放行一次 is False)
 
 # ---------- 3. 待发计数随 outbox 轮询上报 ----------
 计数 = {}

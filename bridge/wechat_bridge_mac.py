@@ -1083,16 +1083,49 @@ def _系统输入空闲秒():
         return None
 
 
+def _门闸阈值秒():
+    """空闲门闸阈值（秒）：读检测配置「空闲门闸秒」，默认 300（5 分钟）。
+    12-20 W41 的 5 秒阈值被实弹否决——阅读/思考时零输入事件但人在，5 秒空闲照样抢窗。"""
+    try:
+        with open("/Users/leon/.dsh/wechat-bridge-detect.json", encoding="utf-8") as f:
+            return float(json.load(f).get("空闲门闸秒") or 300)
+    except Exception:
+        return 300.0
+
+
+_放行一次 = False
+
+
+def _门闸放行():
+    """发送前门闸（12-20 W44 策略重构）。返回 (放行, 原因)。只允许两种自动发送：
+    ①系统键鼠空闲 ≥ 阈值（配置「空闲门闸秒」，默认 5 分钟=用户真离开）；
+    ②微信本来就在前台（发送零打扰）。
+    其余一律延迟排队，侧边栏「立即发送」按钮=用户手点同意（host 下发放行位，用后即清）。"""
+    global _放行一次
+    if _放行一次:
+        _放行一次 = False
+        return True, "用户点了「立即发送」"
+    front = frontmost_app()
+    if front and ("微信" in front or "WeChat" in front):
+        return True, "微信本来就在前台"
+    空闲 = _系统输入空闲秒()
+    if 空闲 is None:
+        return True, "空闲不可知（Quartz 不可用），放行"
+    阈值 = _门闸阈值秒()
+    if 空闲 >= 阈值:
+        return True, "键鼠空闲 %.0f 秒 ≥ 阈值 %.0f 秒（用户已离开）" % (空闲, 阈值)
+    return False, "键鼠空闲仅 %.0f 秒（阈值 %.0f，用户在阅读/操作），排队等" % (空闲, 阈值)
+
+
 def _send_attempt(chat, text, images):
     """单次发送尝试（文本→图片→DB 确认兜底），返回 (ok, 说)。
     重试队列与常规发送共用：草稿保护、焦点归还、DB 误判兜底全部同源。"""
-    # 空闲门闸（12-20 W41 根治窗口抢占）：系统键鼠空闲 <5s = 用户正在打字/操作，
-    # 本轮直接放弃（队列 60s 后自然重试）——绝不激活微信抢用户前台。
-    # 查询本身零打扰（CGEventSource 只读系统输入时间戳）。AX 免激活路线已实验排除：
-    # 微信 4.2 的 AX 树只暴露菜单栏，聊天 UI 不在 AX 树里（自绘 UI）。
-    空闲 = _系统输入空闲秒()
-    if 空闲 is not None and 空闲 < 5.0:
-        return False, "系统键鼠空闲仅 %.1f 秒（用户正在操作），空闲门闸延迟本轮" % 空闲
+    # 空闲门闸（12-20 W44 策略重构）：5 秒空闲挡不住「阅读/思考」态（零输入但人在）——
+    # 现在只允许「用户真离开 ≥5 分钟」或「微信本来在前台」或「用户点立即发送」。
+    # 查询零打扰；AX 免激活路线已实验排除（微信 4.2 AX 树只有菜单栏）。
+    放行, 原因 = _门闸放行()
+    if not 放行:
+        return False, "空闲门闸延迟本轮（%s）" % 原因
     send_ts = time.time()
     ok, 说 = send_via_ui(chat, text) if text else (True, "")
     for p in images:
@@ -1166,6 +1199,8 @@ def outbox_loop(dry_send):
         try:
             r = http_json("/dsh-wechat-bridge/outbox",
                           extra_headers={"x-pending": str(len(_load_pending()))})
+            if isinstance(r, dict) and r.get("放行"):
+                globals()["_放行一次"] = True   # host 下发「立即发送」：下一轮跳过门闸
             if not r.get("ok"):
                 continue
             for item in r.get("消息") or []:

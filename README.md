@@ -22,10 +22,10 @@
 ## 装
 
 ```
-dsh plugin --profile desktop add github:Leon-Algo/dsh-wechat-bridge#mac-ocr-bridge
+dsh plugin --profile desktop add github:Leon-Algo/dsh-wechat-bridge
 ```
 
-或 设置 → 插件 → 安装，填 `github:Leon-Algo/dsh-wechat-bridge#mac-ocr-bridge`。
+或 设置 → 插件 → 安装，填 `github:Leon-Algo/dsh-wechat-bridge`。
 
 装完**重启一次 DSH**，打开 **设置 → 微信自动化**（左侧栏也有「微信自动化」面板）。
 
