@@ -546,8 +546,48 @@ def _归还焦点(prev_app):
         now = frontmost_app()
         if now and ("微信" in now or "WeChat" in now):
             run(["open", "-a", prev_app], timeout=15)
+            log("前台已归还：" + prev_app)
     except Exception:
         pass
+
+
+# 官方占位引导词白名单（12-19 W40「幻影草稿」：空框+占位词被 OCR 读成 4-5 字当草稿）。
+# 主判据不依赖白名单——见 _草稿判定；白名单只辅助清理碎片。
+_占位词 = ("长按鼠标", "语音输入", "按住说话", "点击说话", "长按说话",
+           "输入消息", "说点什么", "说两句", "发言")
+
+
+def _草稿判定(raw, 残文):
+    """发送前草稿判定（12-20 W40 重构，根治「幻影草稿」）。返回 ('空'|'残文'|'草稿', 原始读数)。
+    硬判据：微信输入框**有真实内容时必然出现「发送」按钮**；空框+占位引导词只有虚化
+    占位词、没有按钮。OCR 读到「发送」二字 = 按钮在 = 有实体内容；读不到则框内无实体文本。
+    - 无「发送」：去占位词后剩 ≤3 字碎片 → 占位态判空（碎片=OCR 噪声）；剩余更长则
+      保守按草稿拒发（OCR 漏读按钮时仍保护真草稿，绝不动用户内容）；
+    - 有「发送」：与上次残文精确/模糊匹配 → 自己残文可清场；否则真草稿拒发。
+    注：读库管「收消息」，发送必须操作微信界面——发送前草稿检查只能看界面（OCR），
+    与读库链路无关（李健问过：读库早上了为什么还会被引导词误导）。"""
+    有按钮 = "发送" in raw
+    余 = raw
+    for ph in _占位词:
+        余 = 余.replace(ph, "")
+    余 = 余.replace("发送", "").strip()
+    if not 有按钮:
+        if len(余) <= 3:
+            return "空", raw
+        return "草稿", raw
+    if 残文 and (残文 in raw or raw in 残文):
+        return "残文", raw
+    if len(raw) >= 8 and len(残文) >= 8:
+        hits = windows = 0
+        n = len(raw)
+        step = max(1, (n - 8) // 8)
+        for i in range(0, n - 8, step):
+            windows += 1
+            if raw[i:i + 8] in 残文:
+                hits += 1
+        if windows > 0 and hits >= max(2, windows // 2):
+            return "残文", raw
+    return "草稿", raw
 
 
 # —— 发送重试队列（12-19 W36）：✗ 不再等于丢弃。5 分钟一档、连首败共 5 次，
@@ -692,29 +732,15 @@ def _send_via_ui(chat, text):
     cur = _inp_text()
     if cur is None:
         return False, "发送前截窗失败，无法确认输入框状态，拒绝盲发"
-    if cur:
-        lp = last_pasted.get(nc, "")
-        own = False
-        if lp and (lp in cur or cur in lp):
-            own = True
-        elif lp:
-            # 模糊残文识别：OCR 有噪声时精确子串会失配（14:17 实锤 76 字残文被当草稿），
-            # 采样 cur 的 8 字窗口在 lp 里找，命中过半即认定是自己的残文
-            hits = 0
-            windows = 0
-            n = len(cur)
-            if n >= 8 and len(lp) >= 8:
-                step = max(1, (n - 8) // 8)
-                for i in range(0, n - 8, step):
-                    windows += 1
-                    if cur[i:i + 8] in lp:
-                        hits += 1
-            own = windows > 0 and hits >= max(2, windows // 2)
-        if own:
-            _clear_input()   # 自己上次的残文，清场安全
-            log("清掉上次发送残留的输入框残文（%d 字）" % len(cur))
-        else:
-            return False, "输入框有未发送内容（%d 字，可能是你的草稿），已拒发且未动它；清空后我再发" % len(cur)
+    判定, 原读 = _草稿判定(cur, last_pasted.get(nc, ""))
+    if 判定 == "空":
+        log("输入框判空（原始读数 %d 字：%s——占位引导词/噪声，无「发送」按钮），直接发送"
+            % (len(cur), 原读[:24]))
+    elif 判定 == "残文":
+        _clear_input()   # 自己上次的残文，清场安全
+        log("清掉上次发送残留的输入框残文（%d 字）" % len(cur))
+    else:
+        return False, "输入框有未发送内容（%d 字，可能是你的草稿），已拒发且未动它；清空后我再发" % len(cur)
 
     # ② 粘贴 + 分级验证：先复查（渲染慢一拍很常见，2026-12-01 23:43 实锤 0.8s 就误判），
     #    确实没贴上才清场重贴一次
