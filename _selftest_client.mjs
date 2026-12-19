@@ -134,6 +134,7 @@ const 断言 = (名, 条件, 细节) => {
 // 1 第一帧（还没拉到数据）不炸
 let 树 = 重画()
 断言('第一帧渲染出来了', !!树, 树 && 树.type)
+断言('根容器是滚动容器（overflowY auto，W40 滚动修复）', 树 && 树.props && 树.props.style && 树.props.style.overflowY === 'auto', 树 && 树.props && 树.props.style)
 
 // 2 拉到数据后
 await 等()
