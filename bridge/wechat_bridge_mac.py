@@ -1085,6 +1085,7 @@ def _drain_retry_queue(dry_send):
         text = str(it.get("text") or "")
         images = [str(p) for p in (it.get("images") or [])]
         tries = int(it.get("tries") or 0) + 1
+        上限 = int(it.get("max_tries") or RETRY_MAX)   # 条目可自带放宽上限（如深夜待清草稿的补发给 12）
         if dry_send:
             log("[dry-send] 重试队列(第 %d 次) → %s：%s" % (tries, chat, text[:30]))
             变 = True   # dry 只演练：出队不入回
@@ -1099,7 +1100,7 @@ def _drain_retry_queue(dry_send):
             http_json("/dsh-wechat-bridge/outbox/ack",
                       {"ok": True, "chat": chat, "说": "重试队列第 %d 次补投成功" % tries})
             变 = True   # 成功出队
-        elif tries >= RETRY_MAX:
+        elif tries >= 上限:
             log("✗(重试放弃) → %s：%s —— 已试 %d 次，末错：%s" % (chat, text[:30], tries, str(说)[:60]))
             http_json("/dsh-wechat-bridge/outbox/ack",
                       {"ok": False, "chat": chat, "说": "重试队列 %d 次均失败：%s" % (tries, str(说)[:60])})
@@ -1107,7 +1108,7 @@ def _drain_retry_queue(dry_send):
         else:
             it["tries"], it["next_ts"], it["末错"] = tries, now + RETRY_INTERVAL_SEC, str(说)[:80]
             log("↻(重试第 %d/%d 次失败) → %s：%s → %d 分钟后再试"
-                % (tries, RETRY_MAX, chat, str(说)[:36], RETRY_INTERVAL_SEC // 60))
+                % (tries, 上限, chat, str(说)[:36], RETRY_INTERVAL_SEC // 60))
             剩.append(it)
             变 = True
     if 变:
