@@ -10,7 +10,8 @@
   - 方向：real_sender_id → Name2Id.rowid → username；==SELF_WXID 即自发（跳过）
   - 显示名：contact.db(备注>昵称>别名)，1h 缓存；缺失用 md5 前 8 位兜底
   - 非文本：类型占位提示（图/语音/视频/表情/链接），49 类尝试取 XML <title>
-  - 看门狗：sqlite_master 哈希失配 → {"fallback": True}
+  - 看门狗：核心骨架哈希（排除 Msg_% 动态表）失配 1-2 次按 wal 抖动重试；连续 3 次
+    → 更新基线 + 告警一次 + 回退 OCR 一轮（桥侧探针自动切回，不再永久锁死）
   - 绝不向调用方抛异常：失败返回 None
 """
 import hashlib
@@ -129,15 +130,56 @@ def _decrypt_rel(db_dir, rel, enc_key_hex, tag):
     return plain
 
 
-def _schema_md5(path):
+def _core_schema(path):
+    """核心骨架指纹（排除 Msg_% 动态表）：md5 + 对象名清单。
+    每会话消息表 Msg_<chat> 与其索引（实测 _SENDERSID/_SERVERID/_SORTSEQ/_TYPE_SEQ 四件）
+    随聊天增删，且 4.x 会在 wal 里滚动建索引——属正常演进，不该击穿看门狗；
+    骨架只看 DeleteInfo/Name2Id 这类核心对象。读不开返回 None（交给失败计数路径）。"""
     try:
         c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        rows = c.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall()
+        rows = [(n, s) for n, s in c.execute(
+            "SELECT name, sql FROM sqlite_master ORDER BY name")
+            if not str(n).startswith("Msg_")]
         c.close()
-        return hashlib.md5(repr(rows).encode()).hexdigest()
+        return hashlib.md5(repr(rows).encode()).hexdigest(), [r[0] for r in rows]
     except Exception as e:
         _log("schema_md5 失败:", e)
         return None
+
+
+def _schema_check(cur, smd5, snames, log):
+    """看门狗判定（2026-12-19 修复，替换旧「失配即永久回退」）：
+    - 无基线 → 直接落基线；
+    - 哈希一致 → 连败清零；
+    - 失配 1-2 次 → 视为 wal schema 事务可见性抖动，只计数重试（不回退、不换基线），读库继续；
+    - 连续 3 次 → 骨架确认真变：告警一次（含新旧骨架差异摘要）、更新基线、回退 OCR 一轮；
+      下一轮哈希已一致，桥侧 60s 探针自动切回读库——不再永久锁死。
+    返回 True = 本轮应回退 OCR。"""
+    基线 = cur.get("schema_md5")
+    if not 基线:
+        cur["schema_md5"], cur["schema_names"], cur["schema_连败"] = smd5, snames, 0
+        _save_cursor(cur)
+        return False
+    if smd5 == 基线:
+        if cur.get("schema_连败"):
+            cur["schema_连败"] = 0
+            _save_cursor(cur)
+        return False
+    连败 = (cur.get("schema_连败") or 0) + 1
+    cur["schema_连败"] = 连败
+    if 连败 < 3:
+        log("⚠️ 核心骨架哈希失配 %d/3 —— 按 wal 抖动重试，读库继续" % 连败)
+        _save_cursor(cur)
+        return False
+    旧 = set(cur.get("schema_names") or [])
+    新 = set(snames)
+    增 = sorted(新 - 旧)[:8]
+    减 = sorted(旧 - 新)[:8]
+    log("⚠️ 核心骨架确认变更（连续 %d 次失配）→ 更新基线并回退 OCR 一轮；新增:%s 移除:%s"
+        % (连败, "、".join(增) or "无", "、".join(减) or "无"))
+    cur["schema_md5"], cur["schema_names"], cur["schema_连败"] = smd5, snames, 0
+    _save_cursor(cur)
+    return True
 
 
 def _mtime_pair(db):
@@ -232,14 +274,9 @@ def db_poll(log=None, force=False):
     try:
         plain = _decrypt_rel(db_dir, REL, enc_key_hex, "message_0")
         cur = _load_cursor()
-        smd5 = _schema_md5(plain)
-        if cur.get("schema_md5") and smd5 and cur["schema_md5"] != smd5:
-            log("⚠️ sqlite_master 哈希失配 → 回退 OCR")
-            cur["fallback"] = True
-            _save_cursor(cur)
+        sch = _core_schema(plain)
+        if sch and _schema_check(cur, sch[0], sch[1], log):
             return {"fallback": True}
-        if smd5:
-            cur["schema_md5"] = smd5
         baseline = cur.get("v") != CURSOR_V
         names = _display_names(db_dir, keys, log)
         conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
