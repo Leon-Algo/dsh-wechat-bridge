@@ -43,7 +43,7 @@ def decode_dat(path: str, wxid: str):
         return None
     key = hashlib.md5((uin + wxid).encode()).hexdigest()[:16].encode()
 
-    if blob[4:6] == bytes([0x56, 0x32]):   # "V2"
+    if blob[2:4] == bytes([0x56, 0x32]):   # V2 标记在偏移 2:4
         import struct
         aes_size, xor_size = struct.unpack_from("<II", blob, 6)
         对齐 = aes_size + (16 - aes_size % 16 if aes_size % 16 else 16)
@@ -73,33 +73,54 @@ def decode_dat(path: str, wxid: str):
 
 
 def wxgf最大分区转jpg(buf: bytes):
-    """wxgf 容器（"wxgf"+1B头长+若干 AnnexB 起始码 NAL）→ 取最大分区
-    经 ffmpeg（HEVC）转 JPEG。失败返回 None。"""
+    """wxgf 容器 → 提取最大数据分区（length-prefixed NAL）经 ffmpeg 转 JPEG。
+    语义照抄 chatlog Wxam2pic（12-22 W61 绿幕错乱根因：分区间间隔字节混入 HEVC 流）。"""
     import subprocess
-    起始码 = bytes([0, 0, 0, 1])
-    starts = []
-    i = 8   # 跳过 "wxgf" + 1 字节头长
-    while i + 4 <= len(buf):
-        if buf[i:i + 4] == 起始码:
-            starts.append(i)
-            i += 4
-        else:
-            i += 1
-    if not starts:
+    if len(buf) < 15 or buf[:4] != b"wxgf":
         return None
-    # 12-22 实弹：从第一个起始码到文件尾整流成功（298KB JPEG）；
-    # 「取最大分区」会选中含尾部元数据的尾段反而喂不进 ffmpeg
-    最大 = starts[0]
+    header_len = buf[4]
+    if header_len >= len(buf):
+        return None
+    分区 = []
+    最大占比 = 0.0
+    最大序号 = -1
+    for 起始码 in (bytes([0, 0, 0, 1]), bytes([0, 0, 1])):
+        分区 = []
+        offset = 0
+        while header_len + offset < len(buf):
+            idx = buf.find(起始码, header_len + offset)
+            if idx < 0:
+                break
+            if idx < 4:
+                offset = idx - header_len + 1
+                continue
+            长度 = int.from_bytes(buf[idx - 4:idx], "big")
+            if 长度 <= 0 or idx + 长度 > len(buf):
+                offset = idx - header_len + 1
+                continue
+            分区.append((idx, 长度))
+            占比 = 长度 / len(buf)
+            if 占比 > 最大占比:
+                最大占比 = 占比
+                最大序号 = len(分区) - 1
+            offset = idx - header_len + 长度
+        if 分区:
+            break
+    if not 分区 or 最大序号 < 0:
+        return None
+    起, 长 = 分区[最大序号]
     os.makedirs("/tmp/wxbridge/img", exist_ok=True)
     h265 = "/tmp/wxbridge/img/_seg.hevc"
     jpg = "/tmp/wxbridge/img/_seg.jpg"
     with open(h265, "wb") as f:
-        f.write(buf[最大:])
-    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "hevc", "-i", h265,
-                        "-frames:v", "1", "-q:v", "2", jpg], capture_output=True, timeout=60)
+        f.write(buf[起:起 + 长])
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", h265,
+                        "-vframes", "1", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", jpg],
+                       capture_output=True, timeout=60)
     if r.returncode == 0 and os.path.exists(jpg) and os.path.getsize(jpg) > 100:
         return open(jpg, "rb").read()
     return None
+
 
 def AES_ecb(key: bytes, data: bytes) -> bytes:
     from Crypto.Cipher import AES
