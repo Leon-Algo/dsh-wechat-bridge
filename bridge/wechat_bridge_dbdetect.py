@@ -335,18 +335,6 @@ def db_poll(log=None, force=False):
                                     image_path = f"/tmp/wxbridge/img/{chat_md5[:10]}_{lid}{后缀}.{ext}"
                                     with open(image_path, "wb") as f:
                                         f.write(data)
-                                    if 后缀:
-                                        # 缩略图/半图兜底分辨率低（145px 级）：4x 放大+轻锐化提升
-                                        # 视觉模型小字辨识度（零新依赖；失败不影响主流程）
-                                        try:
-                                            from PIL import Image, ImageFilter, ImageEnhance
-                                            im = Image.open(image_path).convert("RGB")
-                                            im = im.resize((im.width * 4, im.height * 4), Image.LANCZOS)
-                                            im = im.filter(ImageFilter.UnsharpMask(radius=2, percent=80))
-                                            im = ImageEnhance.Contrast(im).enhance(1.15)
-                                            im.save(image_path, quality=92)
-                                        except Exception:
-                                            pass
                                     break
                                     with open(image_path, "wb") as f:
                                         f.write(data)
