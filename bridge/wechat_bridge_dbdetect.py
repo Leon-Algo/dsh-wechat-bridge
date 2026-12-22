@@ -333,6 +333,8 @@ def db_poll(log=None, force=False):
                                     os.makedirs("/tmp/wxbridge/img", exist_ok=True)
                                     后缀 = "_t" if dat.endswith("_t.dat") else ("_h" if dat.endswith("_h.dat") else "")
                                     image_path = f"/tmp/wxbridge/img/{chat_md5[:10]}_{lid}{后缀}.{ext}"
+                                    with open(image_path, "wb") as f:
+                                        f.write(data)
                                     break
                                     with open(image_path, "wb") as f:
                                         f.write(data)
