@@ -29,20 +29,77 @@ def get_uin():
 
 
 def decode_dat(path: str, wxid: str):
-    """解密一个 .dat → (ext, clean_bytes) | None。"""
+    """解密一个 .dat → (ext, clean_bytes) | None。
+    12-22 W61 重写为 V2 三段结构（Tech Scout W60 调研 + 社区四实现交叉验证）：
+    15B 头（magic6 + aes_size LE 恒 1024 + xor_size LE ≤1MB + 0x01）
+    → 前 1KB AES-128-ECB（PKCS7 到 1040）→ 中段明文 → 尾段 xor_size 字节单字节 XOR。
+    旧实现「整个 body 当 AES」只对 <1KB 缩略图碰巧成立，主图全错位。
+    解密产物魔数为 wxgf（微信 HEVC 容器）时取最大 NAL 分区经 ffmpeg 转 JPEG。"""
     uin = get_uin()
     if not uin:
         return None
     blob = open(path, "rb").read()
-    if len(blob) < 31 or blob[:2] != b"\x07\x08":
+    if len(blob) < 31 or blob[:2] != bytes([7, 8]):
         return None
-    body = blob[15:]
-    aligned = body[: len(body) - len(body) % 16]
-    tail = body[len(aligned):]
     key = hashlib.md5((uin + wxid).encode()).hexdigest()[:16].encode()
-    out = AES_ecb(key, aligned) + bytes(b ^ (int(uin) & 0xFF) for b in tail)
+
+    if blob[4:6] == bytes([0x56, 0x32]):   # "V2"
+        import struct
+        aes_size, xor_size = struct.unpack_from("<II", blob, 6)
+        对齐 = aes_size + (16 - aes_size % 16 if aes_size % 16 else 16)
+        对齐 = min(对齐, max(0, len(blob) - 15))
+        dec = AES_ecb(key, blob[15:15 + 对齐])
+        pad = dec[-1] if dec else 0
+        if 1 <= pad <= 16 and all(x == pad for x in dec[-pad:]):
+            dec = dec[:-pad]
+        主体起 = 15 + 对齐
+        主体止 = len(blob) - xor_size
+        raw = blob[主体起:主体止] if 主体止 > 主体起 else b""
+        xor_key = int(uin) & 0xFF
+        tail = bytes(b ^ xor_key for b in blob[len(blob) - xor_size:]) if xor_size else b""
+        out = dec + raw + tail
+    else:
+        # V1 旧格式兜底：整体 AES + 尾部 XOR（历史行为）
+        body = blob[15:]
+        aligned = body[: len(body) - len(body) % 16]
+        tail = body[len(aligned):]
+        out = AES_ecb(key, aligned) + bytes(b ^ (int(uin) & 0xFF) for b in tail)
+
+    if out[:4] == b"wxgf":
+        jpg = wxgf最大分区转jpg(out)
+        if jpg:
+            return ("jpg", jpg)
     return extract_image(out)
 
+
+def wxgf最大分区转jpg(buf: bytes):
+    """wxgf 容器（"wxgf"+1B头长+若干 AnnexB 起始码 NAL）→ 取最大分区
+    经 ffmpeg（HEVC）转 JPEG。失败返回 None。"""
+    import subprocess
+    起始码 = bytes([0, 0, 0, 1])
+    starts = []
+    i = 8   # 跳过 "wxgf" + 1 字节头长
+    while i + 4 <= len(buf):
+        if buf[i:i + 4] == 起始码:
+            starts.append(i)
+            i += 4
+        else:
+            i += 1
+    if not starts:
+        return None
+    # 12-22 实弹：从第一个起始码到文件尾整流成功（298KB JPEG）；
+    # 「取最大分区」会选中含尾部元数据的尾段反而喂不进 ffmpeg
+    最大 = starts[0]
+    os.makedirs("/tmp/wxbridge/img", exist_ok=True)
+    h265 = "/tmp/wxbridge/img/_seg.hevc"
+    jpg = "/tmp/wxbridge/img/_seg.jpg"
+    with open(h265, "wb") as f:
+        f.write(buf[最大:])
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "hevc", "-i", h265,
+                        "-frames:v", "1", "-q:v", "2", jpg], capture_output=True, timeout=60)
+    if r.returncode == 0 and os.path.exists(jpg) and os.path.getsize(jpg) > 100:
+        return open(jpg, "rb").read()
+    return None
 
 def AES_ecb(key: bytes, data: bytes) -> bytes:
     from Crypto.Cipher import AES
