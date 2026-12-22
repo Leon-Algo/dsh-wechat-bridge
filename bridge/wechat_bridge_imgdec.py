@@ -10,6 +10,7 @@
 import glob
 import hashlib
 import os
+import re
 
 UIN_FILE_GLOB = ("/Users/leon/Library/Containers/com.tencent.xinWeChat/Data/Documents/"
                  "app_data/net/kvcomm/key_*_*.statistic")
@@ -80,12 +81,33 @@ def find_dat(attach_root: str, chat_md5: str, file_md5: str):
 
 
 def packed_md5(pk: bytes):
-    """packed_info_data 里 field4(0x22,len32) 的 32 字节 hex 字符串 = 文件 md5。"""
+    """packed_info_data 里 field4(0x22) 的文件 md5。12-22 实锤：4.x 部分消息该字段
+    是「32 位 hex + 尾部杂字符」（如 90f6...b2X），直接整串当文件名会找不到 dat——
+    提取其中 32 位 hex 才是 dat 文件名。这是图片「时好时坏只有占位符」的根因。"""
     i = 0
     while i + 2 <= len(pk):
         tag = pk[i]
         ln = pk[i + 1]
         if tag == 0x22 and ln >= 32:
-            return pk[i + 2:i + 2 + ln].decode("ascii", "ignore")
+            import re as _re
+            value = pk[i + 2:i + 2 + ln].decode("ascii", "ignore")
+            m = _re.search(r"[0-9a-f]{32}", value)
+            return m.group(0) if m else value[:32]
         i += 2 + ln
     return ""
+
+
+def find_dat_all(attach_root: str, chat_md5: str, file_md5: str):
+    """按 原图 > _h > _t 返回**全部存在**的 dat 变体（decode 失败可逐个兜底）。"""
+    m = re.search(r"[0-9a-f]{32}", str(file_md5) or "")
+    if not m:
+        return []
+    file_md5 = m.group(0)
+    pats = []
+    for suf in ("", "_h", "_t"):
+        pats.append(os.path.join(attach_root, chat_md5, "*", "Img", file_md5 + suf + ".dat"))
+    hits = []
+    for pat in pats:
+        for p in sorted(glob.glob(pat), key=os.path.getsize, reverse=True):
+            hits.append(p)
+    return hits

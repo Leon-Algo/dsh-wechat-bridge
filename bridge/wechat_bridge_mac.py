@@ -1182,9 +1182,13 @@ def _drain_retry_queue(dry_send):
                       {"ok": False, "chat": chat, "说": "重试队列 %d 次均失败：%s" % (tries, str(说)[:60])})
             变 = True   # 放弃出队
         else:
-            it["tries"], it["next_ts"], it["末错"] = tries, now + RETRY_INTERVAL_SEC, str(说)[:80]
+            it["tries"], it["末错"] = tries, str(说)[:80]
+            # 草稿保护拒发 = 用户输入框有自己的内容：自动拉长到 30 分钟档（深夜循环激活打扰大）；
+            # 其余失败维持 60s 快档（网络/窗口类瞬时故障尽快补投）
+            间隔 = 1800 if "草稿" in str(说) else RETRY_INTERVAL_SEC
+            it["next_ts"] = now + 间隔
             log("↻(重试第 %d/%d 次失败) → %s：%s → %d 分钟后再试"
-                % (tries, 上限, chat, str(说)[:36], RETRY_INTERVAL_SEC // 60))
+                % (tries, 上限, chat, str(说)[:36], 间隔 // 60))
             剩.append(it)
             变 = True
     if 变:
@@ -1201,6 +1205,10 @@ def outbox_loop(dry_send):
                           extra_headers={"x-pending": str(len(_load_pending()))})
             if isinstance(r, dict) and r.get("放行"):
                 globals()["_放行一次"] = True   # host 下发「立即发送」：下一轮跳过门闸
+                队列 = _load_pending()
+                for it in 队列:
+                    it["next_ts"] = 0   # 放行即到点：按钮承诺 1-2 秒内尝试，不再等 60s
+                _save_pending(队列)
             if not r.get("ok"):
                 continue
             for item in r.get("消息") or []:

@@ -319,15 +319,21 @@ def db_poll(log=None, force=False):
                             fmd5 = imdec.packed_md5(pk or b"")
                             chat_md5 = tbl[4:]
                             att_root = os.path.join(os.path.dirname(db_dir), "msg", "attach")
-                            dat = imdec.find_dat(att_root, chat_md5, fmd5) if fmd5 else None
-                            if dat:
-                                wxid_self = _CHAT_MAP.get(chat_md5, "") or SELF_WXID
-                                wxid_use = wxid_self if wxid_self else SELF_WXID
+                            # 12-22 W57：主图 dat 可能是解不开的新加密变体——按 原> _h> _t
+                            # 逐个尝试，原图失败自动落缩略图（有图有描述优于纯占位符）
+                            变体 = imdec.find_dat_all(att_root, chat_md5, fmd5) if fmd5 else []
+                            if not 变体:
+                                # dat 可能比消息入库晚 1-2 秒落盘（写盘竞态）：等 2 秒重找一次
+                                time.sleep(2)
+                                变体 = imdec.find_dat_all(att_root, chat_md5, fmd5) if fmd5 else []
+                            for dat in 变体:
                                 r = imdec.decode_dat(dat, SELF_WXID)
                                 if r:
                                     ext, data = r
                                     os.makedirs("/tmp/wxbridge/img", exist_ok=True)
-                                    image_path = f"/tmp/wxbridge/img/{chat_md5[:10]}_{lid}.{ext}"
+                                    后缀 = "_t" if dat.endswith("_t.dat") else ("_h" if dat.endswith("_h.dat") else "")
+                                    image_path = f"/tmp/wxbridge/img/{chat_md5[:10]}_{lid}{后缀}.{ext}"
+                                    break
                                     with open(image_path, "wb") as f:
                                         f.write(data)
                         except Exception as e2:
