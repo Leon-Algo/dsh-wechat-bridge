@@ -1207,12 +1207,28 @@ def _drain_retry_queue(dry_send):
             变 = True   # 放弃出队
         else:
             it["tries"], it["末错"] = tries, str(说)[:80]
+            # 12-23 W69：OCR 验证失败 ≠ 发送失败——消息很可能已实际发出（梯度模式频繁
+            # 重试放大了误判，主人实锤重复收到）。「未确认」类失败最多重试 3 次（而非 60），
+            # 3 次后出队不再重试，防重复轰炸；其他失败（门闸延迟等）维持原节奏。
+            if "未确认" in str(说) or "未检测到" in str(说):
+                if tries >= 3:
+                    log("✗(重试放弃) → %s：%s —— OCR 验证失败已试 %d 次，极大概率已送达不再重试防重复"
+                        % (chat, tries, text[:30]))
+                    http_json("/dsh-wechat-bridge/outbox/ack",
+                              {"ok": True, "chat": chat, "说": "OCR 验证失败 %d 次后放弃重试（极大概率已送达）" % tries})
+                    变 = True
+                    continue
+                it["next_ts"] = now + RETRY_INTERVAL_SEC
+                log("↻(重试第 %d/3 次未确认) → %s：%s → %d 秒后再试（可能已发出不再重发）"
+                    % (tries, chat, text[:30], RETRY_INTERVAL_SEC))
+                变 = True
             # 草稿保护拒发 = 用户输入框有自己的内容：自动拉长到 30 分钟档（深夜循环激活打扰大）；
             # 其余失败维持 60s 快档（网络/窗口类瞬时故障尽快补投）
-            间隔 = 1800 if "草稿" in str(说) else RETRY_INTERVAL_SEC
-            it["next_ts"] = now + 间隔
-            log("↻(重试第 %d/%d 次失败) → %s：%s → %d 分钟后再试"
-                % (tries, 上限, chat, str(说)[:36], 间隔 // 60))
+            else:
+                间隔 = 1800 if "草稿" in str(说) else RETRY_INTERVAL_SEC
+                it["next_ts"] = now + 间隔
+                log("↻(重试第 %d/%d 次失败) → %s：%s → %d 分钟后再试"
+                    % (tries, 上限, chat, str(说)[:36], 间隔 // 60))
             剩.append(it)
             变 = True
     if 变:
