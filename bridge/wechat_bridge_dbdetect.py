@@ -46,6 +46,7 @@ SELF_WXID = "wxid_w8syjtioi80q29"
 CURSOR_V = 2
 CRASH_REWIND = 50
 _PLACEHOLDER = {3: "（发来一张图片）", 34: "（发来一段语音）", 43: "（发来一个视频）",
+_上次TTL清理 = 0.0
                 47: "（发来一个表情）"}
 _TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
 _URL_RE = re.compile(r"<url>(.*?)</url>", re.S)
