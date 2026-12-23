@@ -197,8 +197,9 @@ def http_json(path, payload=None, method=None, extra_headers=None):
 # P3a 影子检测层：只读解密库感知（模块缺失/异常时自动静默，不影响 OCR 主路）
 try:
     import wechat_bridge_dbdetect as _dbd
-except Exception:
+except Exception as _e:
     _dbd = None
+    print("[桥] dbdetect 导入失败，读库检测不可用：", repr(_e), flush=True)
 
 
 def refresh_config():
@@ -1178,57 +1179,78 @@ def _drain_retry_queue(dry_send):
     now = time.time()
     剩, 变 = [], False
     for it in 队列:
-        if now < float(it.get("next_ts") or 0):
-            剩.append(it)
-            continue
-        chat = str(it.get("chat") or "").strip()
-        text = str(it.get("text") or "")
-        images = [str(p) for p in (it.get("images") or [])]
-        tries = int(it.get("tries") or 0) + 1
-        上限 = int(it.get("max_tries") or RETRY_MAX)   # 条目可自带放宽上限（如深夜待清草稿的补发给 12）
-        if dry_send:
-            log("[dry-send] 重试队列(第 %d 次) → %s：%s" % (tries, chat, text[:30]))
-            变 = True   # dry 只演练：出队不入回
-            continue
-        ok, 说 = _send_attempt(chat, text, images)
-        if ok:
-            log("✓(重试第 %d 次) → %s：%s" % (tries, chat, text[:30]))
-            sent_echo[(chat, norm(text))] = time.time()
-            sent_texts[norm(text)] = time.time()
-            muted_until[norm(chat)] = time.time() + 15
-            save_state()
-            http_json("/dsh-wechat-bridge/outbox/ack",
-                      {"ok": True, "chat": chat, "说": "重试队列第 %d 次补投成功" % tries})
-            变 = True   # 成功出队
-        elif tries >= 上限:
-            log("✗(重试放弃) → %s：%s —— 已试 %d 次，末错：%s" % (chat, text[:30], tries, str(说)[:60]))
-            http_json("/dsh-wechat-bridge/outbox/ack",
-                      {"ok": False, "chat": chat, "说": "重试队列 %d 次均失败：%s" % (tries, str(说)[:60])})
-            变 = True   # 放弃出队
-        else:
-            it["tries"], it["末错"] = tries, str(说)[:80]
-            # 12-23 W69：OCR 验证失败 ≠ 发送失败——消息很可能已实际发出（梯度模式频繁
-            # 重试放大了误判，主人实锤重复收到）。「未确认」类失败最多重试 3 次（而非 60），
-            # 3 次后出队不再重试，防重复轰炸；其他失败（门闸延迟等）维持原节奏。
-            if "未确认" in str(说) or "未检测到" in str(说):
-                if tries >= 3:
-                    log("✗(重试放弃) → %s：%s —— OCR 验证失败已试 %d 次，极大概率已送达不再重试防重复"
-                        % (chat, tries, text[:30]))
-                    http_json("/dsh-wechat-bridge/outbox/ack",
-                              {"ok": True, "chat": chat, "说": "OCR 验证失败 %d 次后放弃重试（极大概率已送达）" % tries})
-                    变 = True
-                    continue
-                it["next_ts"] = now + RETRY_INTERVAL_SEC
-                log("↻(重试第 %d/3 次未确认) → %s：%s → %d 秒后再试（可能已发出不再重发）"
-                    % (tries, chat, text[:30], RETRY_INTERVAL_SEC))
+        try:
+            if now < float(it.get("next_ts") or 0):
+                剩.append(it)
+                continue
+            chat = str(it.get("chat") or "").strip()
+            text = str(it.get("text") or "")
+            images = [str(p) for p in (it.get("images") or [])]
+            tries = int(it.get("tries") or 0) + 1
+            上限 = int(it.get("max_tries") or RETRY_MAX)   # 条目可自带放宽上限（如深夜待清草稿的补发给 12）
+            # W70 库对账实锤（12-23）：「未确认」类重试每次都先执行了发送（OCR 验证误判），
+            # 15:21-18:04 同一消息库内落 9 次（lid219-224/226/228/230）——放弃判断必须在
+            # 发送之前：≥3 次直接出队，不再碰微信 UI。
+            _已试 = int(it.get("tries") or 0)
+            _上错 = str(it.get("末错") or it.get("首错") or "")
+            if _已试 >= 3 and ("未确认" in _上错 or "未检测到" in _上错):
+                log("✗(重试放弃·发送前拦截) → %s：%s —— 未确认类已试 %d 次（每次实际执行发送，OCR 误判），不再重发"
+                    % (chat, text[:30], _已试))
+                http_json("/dsh-wechat-bridge/outbox/ack",
+                          {"ok": True, "chat": chat, "说": "未确认类 %d 次后发送前拦截（防重复轰炸）" % _已试})
                 变 = True
-            # 草稿保护拒发 = 用户输入框有自己的内容：自动拉长到 30 分钟档（深夜循环激活打扰大）；
-            # 其余失败维持 60s 快档（网络/窗口类瞬时故障尽快补投）
+                continue
+            if dry_send:
+                log("[dry-send] 重试队列(第 %d 次) → %s：%s" % (tries, chat, text[:30]))
+                变 = True   # dry 只演练：出队不入回
+                continue
+            ok, 说 = _send_attempt(chat, text, images)
+            if ok:
+                log("✓(重试第 %d 次) → %s：%s" % (tries, chat, text[:30]))
+                sent_echo[(chat, norm(text))] = time.time()
+                sent_texts[norm(text)] = time.time()
+                muted_until[norm(chat)] = time.time() + 15
+                save_state()
+                http_json("/dsh-wechat-bridge/outbox/ack",
+                          {"ok": True, "chat": chat, "说": "重试队列第 %d 次补投成功" % tries})
+                变 = True   # 成功出队
+            elif tries >= 上限:
+                log("✗(重试放弃) → %s：%s —— 已试 %d 次，末错：%s" % (chat, text[:30], tries, str(说)[:60]))
+                http_json("/dsh-wechat-bridge/outbox/ack",
+                          {"ok": False, "chat": chat, "说": "重试队列 %d 次均失败：%s" % (tries, str(说)[:60])})
+                变 = True   # 放弃出队
             else:
-                间隔 = 1800 if "草稿" in str(说) else RETRY_INTERVAL_SEC
-                it["next_ts"] = now + 间隔
-                log("↻(重试第 %d/%d 次失败) → %s：%s → %d 分钟后再试"
-                    % (tries, 上限, chat, str(说)[:36], 间隔 // 60))
+                it["tries"], it["末错"] = tries, str(说)[:80]
+                # 12-23 W69：OCR 验证失败 ≠ 发送失败——消息很可能已实际发出（梯度模式频繁
+                # 重试放大了误判，主人实锤重复收到）。「未确认」类失败最多重试 3 次（而非 60），
+                # 3 次后出队不再重试，防重复轰炸；其他失败（门闸延迟等）维持原节奏。
+                if "未确认" in str(说) or "未检测到" in str(说):
+                    if tries >= 3:
+                        log("✗(重试放弃) → %s：%s —— OCR 验证失败已试 %d 次，极大概率已送达不再重试防重复"
+                            % (chat, text[:30], tries))
+                        http_json("/dsh-wechat-bridge/outbox/ack",
+                                  {"ok": True, "chat": chat, "说": "OCR 验证失败 %d 次后放弃重试（极大概率已送达）" % tries})
+                        变 = True
+                        continue
+                    it["next_ts"] = now + RETRY_INTERVAL_SEC
+                    log("↻(重试第 %d/3 次未确认) → %s：%s → %d 秒后再试（可能已发出不再重发）"
+                        % (tries, chat, text[:30], RETRY_INTERVAL_SEC))
+                    变 = True
+                # 草稿保护拒发 = 用户输入框有自己的内容：自动拉长到 30 分钟档（深夜循环激活打扰大）；
+                # 其余失败维持 60s 快档（网络/窗口类瞬时故障尽快补投）
+                else:
+                    间隔 = 1800 if "草稿" in str(说) else RETRY_INTERVAL_SEC
+                    it["next_ts"] = now + 间隔
+                    log("↻(重试第 %d/%d 次失败) → %s：%s → %d 分钟后再试"
+                        % (tries, 上限, chat, str(说)[:36], 间隔 // 60))
+                剩.append(it)
+                变 = True
+        except Exception as _e:
+            # 12-23 W70：单条毒丸不卡队列不杀线程——15:37 那次「未确认≥3 次」分支的 log
+            # 参数 TypeError（%d 收到中文 text）在 drain 裸奔下把出站线程打死且零日志，
+            # 主人 6.5 小时收不到任何回复。兜底：保底 60 秒后再试，条目留在队列。
+            log("重试队列单条处理出错（保底 60 秒后再试）：", repr(_e))
+            it["next_ts"] = now + RETRY_INTERVAL_SEC
             剩.append(it)
             变 = True
     if 变:
@@ -1239,7 +1261,12 @@ def outbox_loop(dry_send):
     log("出站轮询已启动（每 %.0f 秒）" % OUTBOX_POLL_SEC)
     while True:
         time.sleep(OUTBOX_POLL_SEC)
-        _drain_retry_queue(dry_send)
+        try:
+            _drain_retry_queue(dry_send)
+        except Exception as _e:
+            # 12-23 W70：drain 此前裸奔在 try 外——任何一次尝试抛异常即整条出站
+            # 线程无声死亡（15:37 实锤 6.5 小时零发送）。兜底：记录并继续。
+            log("出站队列清理出错（线程存活继续）：", repr(_e))
         try:
             r = http_json("/dsh-wechat-bridge/outbox",
                           extra_headers={"x-pending": str(len(_load_pending()))})
@@ -2012,6 +2039,10 @@ def receive_loop(once=False, debug=False):
         except Exception as e:
             log("会话映射加载失败：", repr(e))
     log("检测模式：%s" % _detect_mode())
+    if _detect_mode() == "db" and _dbd is None:
+        # W70：18:04-22:41 实锤——dbdetect 语法坏时 import 静默失败，日志仍打「db」、
+        # 实际跑 OCR，4.6 小时检测降级无人知晓。启动时如实告警。
+        log("⚠️ 配置 db 检测但 dbdetect 模块不可用——实际已回退 OCR（查 bridge/wechat_bridge_dbdetect.py）")
     while True:
         try:
             mode = _detect_mode()
@@ -2218,6 +2249,12 @@ def main():
         log("rotate-test 完成：访问 %d 个会话" % n)
         return
     import threading
+    def _线程异常钩子(a):
+        try:
+            log("线程未捕获异常（已兜底，进程继续）：", getattr(a.exc_type, "__name__", str(a.exc_type)), repr(a.exc_value)[:200])
+        except Exception:
+            pass
+    threading.excepthook = _线程异常钩子
     threading.Thread(target=outbox_loop, args=(args.dry_send,), daemon=True).start()
     try:
         receive_loop(once=args.once or args.scan_debug, debug=args.scan_debug)

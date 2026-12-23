@@ -46,8 +46,8 @@ SELF_WXID = "wxid_w8syjtioi80q29"
 CURSOR_V = 2
 CRASH_REWIND = 50
 _PLACEHOLDER = {3: "（发来一张图片）", 34: "（发来一段语音）", 43: "（发来一个视频）",
-_上次TTL清理 = 0.0
                 47: "（发来一个表情）"}
+_上次TTL清理 = 0.0
 _TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
 _URL_RE = re.compile(r"<url>(.*?)</url>", re.S)
 _FWD_ITEM_PH = {2: "[图片]", 3: "[视频]", 4: "[语音]", 5: "[链接]", 6: "[文件]",
@@ -546,7 +546,9 @@ def confirm_self_text(fragment: str, since_ts: float) -> bool:
                 for (content, flag) in conn.execute(
                         f"SELECT message_content, WCDB_CT_message_content FROM {tbl} "
                         f"WHERE real_sender_id=? AND create_time>=?",
-                        (sr, int(since_ts) - 60)):
+                        # W70：60s 窗口在「每 60s 重试一次的未确认循环」下结构性失效——
+                        # 上一条刚好出窗、本次落库 4s 又追不上，13 连 False 实锤。放宽到 300s。
+                        (sr, int(since_ts) - 300)):
                     c = _decompress(content, flag) or ""
                     if frag in "".join(c.split()):
                         return True
