@@ -252,9 +252,31 @@ def _display_names(db_dir, keys, log):
 _state = {"mtime": None, "last_force": 0.0, "self_rowid": None, "schema": None}
 
 
+def _清理过期临时(log, 目录列表=None):
+    """12-23 W67：临时产物 TTL 清理——解密图/抽帧 /tmp/wxbridge/img 24h；
+    交付掌柜的 assets 附件 7 天（主人明确不要本地堆积）。失败不影响主流程。"""
+    import time as _t
+    now = _t.time()
+    for 目录, 天数 in (目录列表 or (("/tmp/wxbridge/img", 1), ("/Users/leon/.dsh/bot/workspace/assets", 7))):
+        try:
+            for f in os.listdir(目录):
+                p = os.path.join(目录, f)
+                if os.path.isfile(p) and now - os.path.getmtime(p) > 天数 * 86400:
+                    os.remove(p)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log("TTL 清理失败（不影响主流程）:", repr(e))
+
+
 def db_poll(log=None, force=False):
     """一轮检测。返回 list[dict] 新消息 | [] | None 失败 | {"fallback": True}。"""
     log = log or _log
+    global _上次TTL清理
+    _now0 = time.time()
+    if _now0 - _上次TTL清理 > 3600:
+        _上次TTL清理 = _now0
+        _清理过期临时(log)
     try:
         with open(KEYS_FILE, encoding="utf-8") as f:
             keys = json.load(f)
@@ -364,7 +386,65 @@ def db_poll(log=None, force=False):
                                         image_path = final
                         except Exception as e3:
                             log("表情下载失败 lid=%s:" % lid, repr(e3))
+                    elif ltype == 43:
+                        # 视频消息（12-23 W67）：明文 MP4 在 msg/video/<YYYY-MM>/<id>.mp4，
+                        # 按 mtime 与消息时刻（±120s）匹配；抽 3 帧（开头/中点/临近尾）横排合一
+                        try:
+                            xml43 = _decompress(content, ctflag) or ""
+                            时长 = float(re.search(r'playlength="(\d+)"', xml43).group(1)) if 'playlength="' in xml43 else 0.0
+                            年月 = datetime.datetime.fromtimestamp(ct).strftime("%Y-%m")
+                            vdir = os.path.join(os.path.dirname(db_dir), "msg", "video", 年月)
+                            候选 = None
+                            for f in os.listdir(vdir):
+                                p2 = os.path.join(vdir, f)
+                                if f.endswith(".mp4") and abs(os.path.getmtime(p2) - ct) < 120:
+                                    候选 = p2
+                                    break
+                            if 候选:
+                                os.makedirs("/tmp/wxbridge/img", exist_ok=True)
+                                帧们 = []
+                                for i, ss in enumerate((0.1, max(0.1, 时长 / 2), max(0.1, 时长 - 0.3))):
+                                    f2 = f"/tmp/wxbridge/img/vid_{lid}_{i}.jpg"
+                                    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(ss),
+                                                    "-i", 候选, "-frames:v", "1", "-q:v", "3", f2],
+                                                   capture_output=True, timeout=30)
+                                    if os.path.exists(f2):
+                                        帧们.append(f2)
+                                if 帧们:
+                                    三联 = f"/tmp/wxbridge/img/vid_{lid}_3f.jpg"
+                                    输入, 滤镜 = [], ""
+                                    for i, f2 in enumerate(帧们):
+                                        输入 += ["-i", f2]
+                                        滤镜 += f"[{i}:v]"
+                                    滤镜 += f"hstack=inputs={len(帧们)}"
+                                    subprocess.run(["ffmpeg", "-y", "-loglevel", "error"] + 输入 +
+                                                   ["-filter_complex", 滤镜, "-frames:v", "1",
+                                                    "-q:v", "3", 三联], capture_output=True, timeout=30)
+                                    if os.path.exists(三联):
+                                        image_path = 三联
+                        except Exception as e4:
+                            log("视频抽帧失败 lid=%s:" % lid, repr(e4))
                     text = _text_for(ltype, content, ctflag)
+                    if ltype == 49 and image_path is None:
+                        # 文件消息（appmsg type=6，12-23 W67）：附件明文存 msg/file/<YYYY-MM>/，
+                        # 复制到掌柜工作区 assets/，正文带路径交付；未下载则明确提示
+                        try:
+                            xml49 = _decompress(content, ctflag) or ""
+                            if "<type>6</type>" in xml49 and "<title>" in xml49:
+                                标题 = xml49.split("<title>")[1].split("</title>")[0].strip()
+                                年月 = datetime.datetime.fromtimestamp(ct).strftime("%Y-%m")
+                                附件源 = os.path.join(os.path.dirname(db_dir), "msg", "file", 年月, 标题)
+                                if os.path.isfile(附件源):
+                                    assets = "/Users/leon/.dsh/bot/workspace/assets"
+                                    os.makedirs(assets, exist_ok=True)
+                                    import shutil
+                                    目标 = os.path.join(assets, 标题)
+                                    shutil.copyfile(附件源, 目标)
+                                    text = f"📎 收到文件：{标题}（已存 {目标}，掌柜可直接读取）"
+                                else:
+                                    text = f"📎 收到文件：{标题}（文件尚未下载到本地，主人点开下载后下轮自动补存）"
+                        except Exception as e6:
+                            log("文件消息处理失败 lid=%s:" % lid, repr(e6))
                     if not text:
                         text = "（发来一张图片）" if image_path else ""
                     if not text and not image_path:
