@@ -2,6 +2,12 @@
 
 版本号规矩：每改一次 +0.0.1，末位满 10 进位。
 
+## 1.5.2
+
+- **DSH 0.4.0-rc.1 适配**：宿主已删 timer 服务——inject 移除 `timer`（代码内计时全为 Node 内置 setTimeout/setInterval），apply 不再因等不存在的服务而永不执行（12-29 晚实弹：路由 404、桥进程没人拉起、面板「读取中」）。
+- **inject 补 `tools`**：`wechat_block` / `wechat_bind` 走 `ctx.tools.register`，inject 未声明 tools 时 `ctx.tools` 为 undefined（「工具挂不上：cannot get property \"tools\" without inject」）——补声明后两工具在 0.4.0 正常挂载（对照 workbuddy-bridge：`inject = ['webServer', 'tools']`）。
+- 自测：_selftest.mjs 22/22、_selftest_client.mjs 含工具注册模拟全过。
+
 ## 1.5.1
 
 - **品牌 ours 化**：仓库/安装/更新/Star 链接全部指向本 fork（github.com/Leon-Algo/dsh-wechat-bridge，mac-ocr-bridge 分支），作者改 Leon-Algo，清理 B 站引流位；保留对 thawline 原版的致谢。

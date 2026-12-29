@@ -1,6 +1,6 @@
 {
   "name": "dsh-wechat-bridge",
-  "version": "1.5.1",
+  "version": "1.5.2",
     "description": "微信自动化（Leon-Algo fork）：DSH 里的 AI 伙伴和微信双向互通。读微信本地库收消息、UI 自动化发消息，侧边栏一等公民面板。外人只能聊天（工具被硬拦，不能执行命令、不能读写文件）；可配入站白名单限制谁能发消息进来。基于 thawline 原版改进。",
   "license": "MIT",
   "type": "module",
