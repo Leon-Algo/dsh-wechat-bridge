@@ -1,6 +1,9 @@
 // 临时自测：假装是 React + 浏览器，把设置页真正渲染一遍，验「单独绑定」「不回谁」
-const 家 = process.env.DSH_HOME
-if (!家) throw new Error('请设 DSH_HOME')
+// W111：自测必须隔离——曾因跟随真实 DSH_HOME 把 ~/.dsh/wechat-bridge-config.json
+// 覆盖成测试值（12-29 绑定/屏蔽/主人/解释器被污染）。固定用临时家。
+import { mkdirSync } from 'node:fs'
+const 家 = '/tmp/wx-selftest-home'
+mkdirSync(家, { recursive: true })
 
 // ---------- 迷你 React ----------
 const 状态 = []

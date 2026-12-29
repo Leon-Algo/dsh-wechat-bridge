@@ -1,9 +1,15 @@
 // 临时自测：假 ctx 把 host.js 跑起来，验 保存/绑定/屏蔽/工具/最近聊天
-import { apply } from './lib/host.js'
+// W111：自测必须隔离——曾因跟随真实 DSH_HOME 把 ~/.dsh/wechat-bridge-config.json
+// 覆盖成测试值（12-29 绑定/屏蔽/主人/解释器被污染，桥起在残 venv 上）。
+// host.js 顶层 `const 目录 = process.env.DSH_HOME` 在模块加载时求值——必须先设 env
+// 再动态 import，静态 import 会先于本模块体执行、env 还指着真实 ~/.dsh。
+process.env.DSH_HOME = '/tmp/wx-selftest-home'
 import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+const { apply } = await import('./lib/host.js')
 
 const 家 = process.env.DSH_HOME
+mkdirSync(家, { recursive: true })
 const 配置路径 = join(家, 'wechat-bridge-config.json')
 const 聊天路径 = join(家, 'wechat-bridge-chats.json')
 
